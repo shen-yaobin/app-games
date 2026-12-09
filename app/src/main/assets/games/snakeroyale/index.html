@@ -1,0 +1,832 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>贪吃蛇大战 · SNAKE ROYALE</title>
+<style>
+  html,body{margin:0;height:100%;background:#05070c;overflow:hidden;
+    font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+    -webkit-tap-highlight-color:transparent;}
+  #wrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;
+    background:radial-gradient(120% 90% at 50% 40%,#0b1220 0%,#05070c 72%);}
+  canvas{display:block;touch-action:none;cursor:crosshair;}
+  #rot{display:none;position:fixed;inset:0;z-index:9;background:#05070c;color:#9fd4ff;
+    align-items:center;justify-content:center;flex-direction:column;gap:14px;font-size:15px;letter-spacing:1px;}
+  #rot b{font-size:26px;font-weight:700;color:#e8f6ff;}
+  @media (orientation:portrait) and (max-width:900px){ #rot{display:flex;} }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="c"></canvas></div>
+<div id="rot"><b>横过来玩</b>竞技场是横的</div>
+<script>
+(() => {
+'use strict';
+
+const VW = 960, VH = 640;           // 画布逻辑尺寸
+const WW = 1900, WH = 1300;         // 场地（不放大，遇人率高）
+const SPACING = 4;                  // 身体节点间距
+const START_MASS = 34;
+const BASE_SPEED = 152, BOOST_SPEED = 272;
+const BOTS = 8;
+const PELLET_MAX = 780;
+const NAMES = ['青鳞','赤斑','老八','竹叶青','银环','夜行','铁头','七寸'];
+
+const cvs = document.getElementById('c');
+const ctx = cvs.getContext('2d');
+function fit(){
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  cvs.width = Math.round(VW * dpr);
+  cvs.height = Math.round(VH * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const s = Math.min(innerWidth / VW, innerHeight / VH);
+  cvs.style.width = Math.round(VW * s) + 'px';
+  cvs.style.height = Math.round(VH * s) + 'px';
+}
+fit();
+addEventListener('resize', fit);
+addEventListener('orientationchange', fit);
+
+/* ---------------- 工具 ---------------- */
+const TAU = Math.PI * 2;
+const clamp = (v,a,b) => v < a ? a : v > b ? b : v;
+const rnd = (a,b) => a + Math.random() * (b - a);
+function angNorm(a){ while(a > Math.PI) a -= TAU; while(a < -Math.PI) a += TAU; return a; }
+function angDiff(a,b){ return angNorm(a - b); }
+function hypot2(dx,dy){ return Math.sqrt(dx*dx + dy*dy); }
+
+/* ---------------- 音频 ---------------- */
+let AC = null;
+function audio(){
+  if(AC) return AC;
+  try { AC = new (window.AudioContext || window.webkitAudioContext)(); } catch(e){ AC = null; }
+  return AC;
+}
+function tone(f0, f1, dur, type, vol){
+  const ac = audio(); if(!ac) return;
+  const o = ac.createOscillator(), g = ac.createGain();
+  o.type = type || 'sine';
+  o.frequency.setValueAtTime(f0, ac.currentTime);
+  o.frequency.exponentialRampToValueAtTime(Math.max(30, f1), ac.currentTime + dur);
+  g.gain.setValueAtTime(0.0001, ac.currentTime);
+  g.gain.exponentialRampToValueAtTime(vol || 0.13, ac.currentTime + 0.01);
+  g.gain.exponentialRampToValueAtTime(0.0001, ac.currentTime + dur);
+  o.connect(g); g.connect(ac.destination);
+  o.start(); o.stop(ac.currentTime + dur + 0.02);
+}
+
+/* ---------------- 状态 ---------------- */
+const S = { mode:'menu', t:0, shake:0, cam:{x:WW/2, y:WH/2, z:1}, best:0, bestRank:99 };
+let snakes = [], pellets = [], me = null;
+let mouse = { x:VW/2, y:VH/2 }, wantBoost = false;
+let killCount = 0;
+
+/* ---------------- 生成 ---------------- */
+// 预渲染 12 挡色相的光点，避免每帧给每个光点建渐变
+const GLOW = [];
+(function makeGlows(){
+  for(let i=0;i<12;i++){
+    const c = document.createElement('canvas');
+    c.width = c.height = 64;
+    const g = c.getContext('2d');
+    const hue = i * 30;
+    const rg = g.createRadialGradient(32,32,0,32,32,32);
+    rg.addColorStop(0,    `hsla(${hue},100%,82%,0.95)`);
+    rg.addColorStop(0.22, `hsla(${hue},100%,66%,0.55)`);
+    rg.addColorStop(0.55, `hsla(${hue},100%,58%,0.16)`);
+    rg.addColorStop(1,    `hsla(${hue},100%,58%,0)`);
+    g.fillStyle = rg;
+    g.fillRect(0,0,64,64);
+    GLOW.push(c);
+  }
+})();
+
+function makePellet(x, y, hue, m, noEat){
+  return { x, y, hue, m, r:1.6 + m * 0.9, born:0, dead:false, noEat: noEat || 0 };
+}
+function spawnPellets(n){
+  for(let i=0;i<n;i++){
+    pellets.push(makePellet(rnd(60, WW-60), rnd(60, WH-60), rnd(0,360), Math.random() < 0.82 ? 1 : 3));
+  }
+}
+function makeSnake(opts){
+  const ang = rnd(0, TAU);
+  const s = {
+    isPlayer: !!opts.isPlayer, name: opts.name, hue: opts.hue,
+    x: opts.x, y: opts.y, ang, targetAng: ang,
+    mass: START_MASS, path: [], acc: 0, boost: false, dropAcc: 0,
+    dead: false, deadT: 0, kills: 0, kind: 'bot',
+    think: rnd(0, 0.2), wander: ang
+  };
+  for(let i=0;i<START_MASS;i++) s.path.push({ x: s.x - Math.cos(ang) * i * SPACING, y: s.y - Math.sin(ang) * i * SPACING });
+  return s;
+}
+function radiusOf(s){ return 6.4 + Math.min(11, (s.mass - START_MASS) * 0.032); }
+
+function resetWorld(){
+  snakes = []; pellets = []; killCount = 0; S.t = 0; S.shake = 0; S.bestRank = 99;
+  spawnPellets(PELLET_MAX);
+  const px = WW/2 + rnd(-120,120), py = WH/2 + rnd(-120,120);
+  me = makeSnake({ isPlayer:true, name:'你', hue:188, x:px, y:py });
+  me.kind = 'player';
+  snakes.push(me);
+  for(let i=0;i<BOTS;i++){
+    let x, y, ok = false, tries = 0;
+    while(!ok && tries++ < 60){
+      x = rnd(240, WW-240); y = rnd(240, WH-240);
+      ok = hypot2(x - me.x, y - me.y) > 420;
+      for(const o of snakes) if(hypot2(x - o.x, y - o.y) < 320) ok = false;
+    }
+    snakes.push(makeSnake({ name:NAMES[i % NAMES.length], hue:(i * 47 + 20) % 360, x, y }));
+  }
+  S.cam.x = me.x; S.cam.y = me.y; S.cam.z = 1;
+  S.mode = 'play';
+}
+
+/* ---------------- 输入 ---------------- */
+function toCanvas(clientX, clientY){
+  const r = cvs.getBoundingClientRect();
+  return { x:(clientX - r.left) / r.width * VW, y:(clientY - r.top) / r.height * VH };
+}
+addEventListener('mousemove', e => {
+  const p = toCanvas(e.clientX, e.clientY);
+  mouse.x = clamp(p.x, 0, VW); mouse.y = clamp(p.y, 0, VH);
+});
+addEventListener('mousedown', e => {
+  if(e.button !== 0) return;
+  if(S.mode === 'menu'){ resetWorld(); return; }
+  if(S.mode === 'over'){ resetWorld(); return; }
+  wantBoost = true;
+});
+addEventListener('mouseup', () => { wantBoost = false; });
+addEventListener('touchstart', e => {
+  if(e.touches.length){
+    const t = e.touches[0], p = toCanvas(t.clientX, t.clientY);
+    mouse.x = clamp(p.x, 0, VW); mouse.y = clamp(p.y, 0, VH);
+  }
+  if(S.mode !== 'play'){ resetWorld(); return; }
+  wantBoost = true;
+  e.preventDefault();
+}, { passive:false });
+addEventListener('touchmove', e => {
+  if(e.touches.length){
+    const t = e.touches[0], p = toCanvas(t.clientX, t.clientY);
+    mouse.x = clamp(p.x, 0, VW); mouse.y = clamp(p.y, 0, VH);
+  }
+  e.preventDefault();
+}, { passive:false });
+addEventListener('touchend', () => { wantBoost = false; });
+addEventListener('keydown', e => {
+  if(e.code === 'Space'){ wantBoost = true; e.preventDefault(); }
+  if(e.key === 'Enter' || e.key === ' '){
+    if(S.mode !== 'play'){ resetWorld(); e.preventDefault(); }
+  }
+  if(e.key === 'r' || e.key === 'R'){ if(S.mode === 'play') resetWorld(); }
+});
+addEventListener('keyup', e => { if(e.code === 'Space') wantBoost = false; });
+
+/* ---------------- 世界坐标换算（屏幕 -> 世界） ---------------- */
+function screenToWorld(sx, sy){
+  const z = S.cam.z;
+  return {
+    x: (sx - VW/2) / z + S.cam.x,
+    y: (sy - VH/2) / z + S.cam.y
+  };
+}
+
+/* ---------------- 死亡与掉落 ---------------- */
+function spill(s, cause){
+  const hue = s.hue;
+  const step = 3;
+  const budget = Math.max(0, 1500 - pellets.length);   // 长期对局也别让光点无限堆积
+  let made = 0;
+  for(let i=2;i<s.path.length;i+=step){
+    if(made >= budget) break;
+    made++;
+    const p = s.path[i];
+    const m = s.mass > 120 ? 3 : 2;
+    pellets.push(makePellet(p.x + rnd(-4,4), p.y + rnd(-4,4), hue, m));
+  }
+  s.dead = true; s.deadT = S.t;
+  if(s.isPlayer){
+    S.mode = 'over';
+    S.shake = 1.2;
+    tone(180, 50, 0.65, 'sawtooth', 0.17);
+  } else {
+    if(cause && cause.isPlayer){ me.kills++; }
+    tone(220, 70, 0.30, 'square', 0.07);
+  }
+}
+
+/* ---------------- 蛇的推进 ---------------- */
+function stepSnake(s, dt){
+  if(s.dead) return;
+
+  const turn = s.boost ? 2.7 : 3.5;
+  const d = angDiff(s.targetAng, s.ang);
+  s.ang = angNorm(s.ang + clamp(d, -turn * dt, turn * dt));
+
+  const sp = s.boost ? BOOST_SPEED : BASE_SPEED;
+  s.x += Math.cos(s.ang) * sp * dt;
+  s.y += Math.sin(s.ang) * sp * dt;
+
+  if(s.boost){
+    s.mass -= dt * 3.0;
+    if(s.mass < START_MASS * 0.9){ s.boost = false; }
+    s.dropAcc += dt;
+    if(s.dropAcc > 0.13){
+      s.dropAcc = 0;
+      // 掉在身后，且短时间内谁都不能吃（否则自己转眼就捡回来）
+      pellets.push(makePellet(s.x - Math.cos(s.ang) * 14, s.y - Math.sin(s.ang) * 14, s.hue, 1, 0.55));
+    }
+  }
+
+  s.acc += sp * dt;
+  let guard = 0;
+  while(s.acc >= SPACING && guard++ < 40){
+    s.acc -= SPACING;
+    s.path.unshift({ x:s.x, y:s.y });
+  }
+  const want = Math.max(8, Math.floor(s.mass));
+  while(s.path.length > want) s.path.pop();
+
+  // 撞墙
+  const r = radiusOf(s);
+  if(s.x < r || s.x > WW - r || s.y < r || s.y > WH - r){
+    spill(s, null);
+    return;
+  }
+
+  // 自撞（跳过脖子前几节）
+  for(let i = 14; i < s.path.length; i += 2){
+    const p = s.path[i];
+    const dx = s.x - p.x, dy = s.y - p.y;
+    if(dx*dx + dy*dy < (r * 1.25) * (r * 1.25)){
+      spill(s, null);
+      return;
+    }
+  }
+
+  // 撞别人
+  for(const o of snakes){
+    if(o === s || o.dead) continue;
+    const ro = radiusOf(o);
+    const rr = r + ro;
+    for(let i = 3; i < o.path.length; i += 2){
+      const p = o.path[i];
+      const dx = s.x - p.x, dy = s.y - p.y;
+      if(dx*dx + dy*dy < rr*rr){ spill(s, o); return; }
+    }
+  }
+
+  // 吃
+  const eatR = r + 4;
+  for(let i=pellets.length-1; i>=0; i--){
+    const p = pellets[i];
+    if(p.dead || p.noEat > 0) continue;
+    const dx = p.x - s.x, dy = p.y - s.y;
+    if(dx*dx + dy*dy < (eatR + p.r) * (eatR + p.r)){
+      s.mass += p.m * 2.2;
+      pellets.splice(i, 1);
+      if(s.isPlayer){
+        S.best = Math.max(S.best, Math.floor(s.mass));
+        tone(520 + Math.min(400, s.mass * 1.4), 780 + Math.min(400, s.mass * 1.4), 0.05, 'sine', 0.05);
+      }
+    }
+  }
+}
+
+/* ---------------- 电脑 AI ---------------- */
+function botThink(b){
+  const look = 150;
+  let avx = 0, avy = 0, danger = 0;
+
+  // 躲别人身体
+  for(const o of snakes){
+    if(o === b || o.dead) continue;
+    const ro = radiusOf(o);
+    for(let i=0;i<o.path.length;i+=2){
+      const p = o.path[i];
+      const dx = b.x - p.x, dy = b.y - p.y;
+      const d2 = dx*dx + dy*dy;
+      if(d2 > look*look) continue;
+      const d = Math.sqrt(d2) || 0.001;
+      const w = (look - d) / look;
+      avx += dx / d * w * w * 2.2;
+      avy += dy / d * w * w * 2.2;
+      danger += w;
+    }
+  }
+  // 躲墙
+  const m = 220;
+  if(b.x < m)                  { avx += (m - b.x) / m * 3.4; }
+  if(b.x > WW - m)             { avx -= (b.x - (WW - m)) / m * 3.4; }
+  if(b.y < m)                  { avy += (m - b.y) / m * 3.4; }
+  if(b.y > WH - m)             { avy -= (b.y - (WH - m)) / m * 3.4; }
+
+  // 找食物
+  let tx = 0, ty = 0, best = 1e9;
+  for(const p of pellets){
+    if(p.dead) continue;
+    const dx = p.x - b.x, dy = p.y - b.y;
+    const d2 = dx*dx + dy*dy;
+    const score = d2 / (p.m * p.m);
+    if(score < best){ best = score; tx = dx; ty = dy; }
+  }
+
+  // 猎杀倾向：对手头部在附近且自己更长，就绕去切
+  let hunt = null;
+  for(const o of snakes){
+    if(o === b || o.dead) continue;
+    const d = hypot2(o.x - b.x, o.y - b.y);
+    if(d < 260 && b.mass > o.mass * 1.25){ hunt = o; break; }
+  }
+
+  let sx, sy;
+  if(hunt){
+    // 抢到对手前方
+    const lead = 90;
+    sx = hunt.x + Math.cos(hunt.ang) * lead - b.x;
+    sy = hunt.y + Math.sin(hunt.ang) * lead - b.y;
+  } else if(tx || ty){
+    const d = hypot2(tx, ty) || 1;
+    sx = tx / d; sy = ty / d;
+  } else {
+    sx = Math.cos(b.wander); sy = Math.sin(b.wander);
+  }
+
+  let vx = sx * 1.0 + avx * 1.5;
+  let vy = sy * 1.0 + avy * 1.5;
+  if(hypot2(vx, vy) < 0.01){ vx = Math.cos(b.wander); vy = Math.sin(b.wander); }
+  b.targetAng = Math.atan2(vy, vx);
+
+  // 加速：逃命或抢食
+  b.boost = (danger > 1.6 && b.mass > 70) || (b.mass > 260 && Math.random() < 0.02);
+}
+
+/* ---------------- 主更新 ---------------- */
+function update(dt){
+  dt = Math.min(dt, 0.033);
+  S.t += dt;
+  S.shake = Math.max(0, S.shake - dt * 2.4);
+
+  if(S.mode !== 'play') return;
+
+  // 玩家朝向
+  if(me && !me.dead){
+    const w = screenToWorld(mouse.x, mouse.y);
+    const dx = w.x - me.x, dy = w.y - me.y;
+    if(hypot2(dx, dy) > 8) me.targetAng = Math.atan2(dy, dx);
+    me.boost = wantBoost && me.mass > START_MASS * 0.92;
+  }
+
+  // 电脑思考（限频）
+  for(const b of snakes){
+    if(b.dead || b.isPlayer) continue;
+    b.think -= dt;
+    if(b.think <= 0){ b.think = 0.08 + Math.random() * 0.05; botThink(b); }
+  }
+
+  for(const s of snakes) stepSnake(s, dt);
+
+  // 重生
+  for(const s of snakes){
+    if(s.dead && !s.isPlayer && S.t - s.deadT > 1.8){
+      s.dead = false;
+      s.mass = START_MASS;
+      let x, y, ok = false, tries = 0;
+      while(!ok && tries++ < 40){
+        x = rnd(240, WW-240); y = rnd(240, WH-240); ok = true;
+        for(const o of snakes) if(!o.dead && hypot2(x-o.x, y-o.y) < 340) ok = false;
+      }
+      s.x = x; s.y = y; s.ang = rnd(0,TAU); s.targetAng = s.ang;
+      s.path = [];
+      for(let i=0;i<START_MASS;i++) s.path.push({ x:x - Math.cos(s.ang)*i*SPACING, y:y - Math.sin(s.ang)*i*SPACING });
+      s.acc = 0; s.boost = false; s.kills = 0;
+    }
+  }
+
+  // 补充食物
+  if(pellets.length < PELLET_MAX - 90){
+    const add = Math.min(10, PELLET_MAX - pellets.length);
+    for(let i=0;i<add;i++) pellets.push(makePellet(rnd(60, WW-60), rnd(60, WH-60), rnd(0,360), Math.random() < 0.86 ? 1 : 3));
+  }
+  for(const p of pellets){
+    p.born = Math.min(1, p.born + dt * 4);
+    if(p.noEat > 0) p.noEat = Math.max(0, p.noEat - dt);
+  }
+
+  // 相机
+  if(me && !me.dead){
+    S.rankT = (S.rankT || 0) + dt;
+    if(S.rankT > 0.3){ S.rankT = 0; S.bestRank = Math.min(S.bestRank, myRank()); }
+    S.best = Math.max(S.best, Math.floor(me.mass));
+    const zTarget = clamp(1 - (me.mass - START_MASS) / 2600, 0.58, 1);
+    S.cam.z += (zTarget - S.cam.z) * Math.min(1, dt * 1.6);
+    S.cam.x += (me.x - S.cam.x) * Math.min(1, dt * 7);
+    S.cam.y += (me.y - S.cam.y) * Math.min(1, dt * 7);
+    // 限制相机不要露出场地外的空白
+    const halfW = VW / 2 / S.cam.z, halfH = VH / 2 / S.cam.z;
+    S.cam.x = clamp(S.cam.x, halfW, WW - halfW);
+    S.cam.y = clamp(S.cam.y, halfH, WH - halfH);
+  }
+}
+
+/* ---------------- 排行榜 ---------------- */
+function ranking(){
+  return snakes.filter(s => !s.dead).sort((a,b) => b.mass - a.mass);
+}
+function myRank(){
+  const r = ranking();
+  const i = r.indexOf(me);
+  return i < 0 ? r.length + 1 : i + 1;
+}
+
+/* ---------------- 绘制 ---------------- */
+function drawArena(){
+  const z = S.cam.z;
+  const g = ctx.createLinearGradient(0,0,0,VH);
+  g.addColorStop(0, '#0a1220');
+  g.addColorStop(1, '#06090f');
+  ctx.fillStyle = g;
+  ctx.fillRect(0,0,VW,VH);
+
+  // 网格（世界坐标）
+  const left = S.cam.x - VW/2/z, right = S.cam.x + VW/2/z;
+  const top = S.cam.y - VH/2/z, bottom = S.cam.y + VH/2/z;
+  const G = 80;
+  ctx.save();
+  ctx.strokeStyle = 'rgba(90,140,200,0.055)';
+  ctx.lineWidth = 1 / z;
+  ctx.beginPath();
+  for(let x = Math.floor(left/G)*G; x <= right; x += G){ ctx.moveTo(x, top); ctx.lineTo(x, bottom); }
+  for(let y = Math.floor(top/G)*G; y <= bottom; y += G){ ctx.moveTo(left, y); ctx.lineTo(right, y); }
+  ctx.stroke();
+  ctx.restore();
+
+  // 边界
+  ctx.strokeStyle = 'rgba(120,190,255,0.30)';
+  ctx.lineWidth = 3 / z;
+  ctx.strokeRect(0, 0, WW, WH);
+  ctx.strokeStyle = 'rgba(120,190,255,0.08)';
+  ctx.lineWidth = 16 / z;
+  ctx.strokeRect(0, 0, WW, WH);
+}
+
+function drawPellets(){
+  const z = S.cam.z;
+  const left = S.cam.x - VW/2/z - 50, right = S.cam.x + VW/2/z + 50;
+  const top = S.cam.y - VH/2/z - 50, bottom = S.cam.y + VH/2/z + 50;
+  const buckets = [];
+  for(let i=0;i<12;i++) buckets.push(null);
+  for(const p of pellets){
+    if(p.x < left || p.x > right || p.y < top || p.y > bottom) continue;
+    const b = ((p.hue / 30) | 0) % 12;
+    (buckets[b] || (buckets[b] = [])).push(p);
+  }
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  const t = S.t;
+  for(let i=0;i<12;i++){
+    const arr = buckets[i];
+    if(!arr) continue;
+    const sprite = GLOW[i];
+    for(const p of arr){
+      const pulse = 0.72 + 0.28 * Math.sin(t * 3 + p.x * 0.01 + p.y * 0.013);
+      const r = p.r * (0.55 + 0.45 * p.born);
+      const s = r * 11 * pulse;
+      ctx.globalAlpha = 0.72 * pulse;
+      ctx.drawImage(sprite, p.x - s/2, p.y - s/2, s, s);
+    }
+  }
+  ctx.globalAlpha = 1;
+  for(let i=0;i<12;i++){
+    const arr = buckets[i];
+    if(!arr) continue;
+    ctx.fillStyle = `hsla(${i*30},100%,86%,0.95)`;
+    for(const p of arr){
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.r * (0.6 + 0.4 * p.born), 0, TAU);
+      ctx.fill();
+    }
+  }
+  ctx.restore();
+}
+
+function drawSnake(s){
+  if(s.dead || s.path.length < 2) return;
+  const r = radiusOf(s);
+  const hue = s.hue;
+  const isMe = s.isPlayer;
+
+  // 身体渐变（从头到尾）
+  ctx.save();
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
+
+  const trace = (from, step) => {
+    ctx.beginPath();
+    ctx.moveTo(s.path[0].x, s.path[0].y);
+    for(let i = from; i < s.path.length; i += step) ctx.lineTo(s.path[i].x, s.path[i].y);
+  };
+
+  // 外发光
+  ctx.globalCompositeOperation = 'lighter';
+  ctx.strokeStyle = `hsla(${hue},100%,60%,${s.boost ? 0.30 : 0.16})`;
+  ctx.lineWidth = r * 3.4;
+  trace(1, 2);
+  ctx.stroke();
+
+  ctx.globalCompositeOperation = 'source-over';
+  // 主体
+  const grad = ctx.createLinearGradient(s.path[0].x, s.path[0].y,
+    s.path[s.path.length-1].x, s.path[s.path.length-1].y);
+  grad.addColorStop(0, `hsl(${hue},85%,${isMe ? 68 : 58}%)`);
+  grad.addColorStop(1, `hsl(${hue},75%,${isMe ? 44 : 36}%)`);
+  ctx.strokeStyle = grad;
+  ctx.lineWidth = r * 2;
+  trace(1, 2);
+  ctx.stroke();
+
+  // 内高光
+  ctx.strokeStyle = `hsla(${hue},100%,88%,0.35)`;
+  ctx.lineWidth = r * 0.55;
+  trace(3, 3);
+  ctx.stroke();
+
+  // 头
+  const h = s.path[0];
+  ctx.fillStyle = `hsl(${hue},90%,${isMe ? 72 : 62}%)`;
+  ctx.beginPath(); ctx.arc(h.x, h.y, r * 1.16, 0, TAU); ctx.fill();
+  ctx.strokeStyle = `hsla(${hue},100%,92%,0.55)`;
+  ctx.lineWidth = 1.6 / S.cam.z;
+  ctx.beginPath(); ctx.arc(h.x, h.y, r * 1.16, 0, TAU); ctx.stroke();
+
+  // 眼睛
+  const ex = Math.cos(s.ang), ey = Math.sin(s.ang);
+  const nx = -ey, ny = ex;
+  const eyeD = r * 0.62, eyeO = r * 0.52;
+  for(const sgn of [-1, 1]){
+    const exx = h.x + ex * eyeD + nx * eyeO * sgn;
+    const eyy = h.y + ey * eyeD + ny * eyeO * sgn;
+    ctx.fillStyle = '#f7fdff';
+    ctx.beginPath(); ctx.arc(exx, eyy, r * 0.30, 0, TAU); ctx.fill();
+    ctx.fillStyle = '#08131c';
+    ctx.beginPath(); ctx.arc(exx + ex * r * 0.12, eyy + ey * r * 0.12, r * 0.16, 0, TAU); ctx.fill();
+  }
+
+  // 名字
+  ctx.restore();
+  if(!isMe){
+    ctx.save();
+    ctx.font = `600 ${Math.max(10, 12 / S.cam.z)}px -apple-system,"PingFang SC",sans-serif`;
+    ctx.fillStyle = `hsla(${hue},90%,80%,0.55)`;
+    ctx.textAlign = 'center';
+    ctx.fillText(s.name, h.x, h.y - r * 2.2);
+    ctx.restore();
+  }
+}
+
+function drawMinimap(){
+  const pad = 18, w = 148, h = 100;
+  const x = VW - w - pad, y = VH - h - pad;
+  ctx.save();
+  ctx.fillStyle = 'rgba(8,14,24,0.72)';
+  ctx.strokeStyle = 'rgba(120,190,255,0.20)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.roundRect ? ctx.roundRect(x, y, w, h, 8) : ctx.rect(x, y, w, h);
+  ctx.fill(); ctx.stroke();
+
+  const sx = w / WW, sy = h / WH;
+  for(const s of snakes){
+    if(s.dead) continue;
+    const px = x + s.x * sx, py = y + s.y * sy;
+    if(s.isPlayer){
+      ctx.fillStyle = '#8ce8ff';
+      ctx.beginPath(); ctx.arc(px, py, 3.4, 0, TAU); ctx.fill();
+      ctx.strokeStyle = 'rgba(140,232,255,0.45)';
+      ctx.beginPath(); ctx.arc(px, py, 6.5, 0, TAU); ctx.stroke();
+    } else {
+      ctx.fillStyle = `hsla(${s.hue},80%,60%,0.75)`;
+      ctx.beginPath(); ctx.arc(px, py, 2, 0, TAU); ctx.fill();
+    }
+  }
+  // 视野框
+  const z = S.cam.z;
+  ctx.strokeStyle = 'rgba(140,232,255,0.18)';
+  ctx.strokeRect(x + (S.cam.x - VW/2/z) * sx, y + (S.cam.y - VH/2/z) * sy,
+                 (VW / z) * sx, (VH / z) * sy);
+  ctx.restore();
+}
+
+function drawHUD(){
+  ctx.save();
+  ctx.textBaseline = 'middle';
+
+  // 左侧：长度
+  const len = me && !me.dead ? Math.floor(me.mass) : 0;
+  ctx.textAlign = 'left';
+  ctx.font = '700 30px -apple-system,"PingFang SC",sans-serif';
+  ctx.fillStyle = '#e9f8ff';
+  ctx.fillText(String(len), 30, 42);
+  ctx.font = '600 12px ui-monospace,SFMono-Regular,Menlo,monospace';
+  ctx.fillStyle = 'rgba(140,200,240,0.55)';
+  ctx.fillText('长度', 30, 66);
+
+  ctx.font = '700 22px -apple-system,"PingFang SC",sans-serif';
+  ctx.fillStyle = '#ffd9a0';
+  ctx.fillText(String(me ? me.kills : 0), 100, 42);
+  ctx.font = '600 12px ui-monospace,SFMono-Regular,Menlo,monospace';
+  ctx.fillStyle = 'rgba(255,200,150,0.5)';
+  ctx.fillText('击杀', 100, 66);
+
+  const rk = myRank(), total = snakes.filter(s => !s.dead).length;
+  ctx.font = '700 22px -apple-system,"PingFang SC",sans-serif';
+  ctx.fillStyle = '#a8e8c0';
+  ctx.fillText(`#${rk}`, 160, 42);
+  ctx.font = '600 12px ui-monospace,SFMono-Regular,Menlo,monospace';
+  ctx.fillStyle = 'rgba(150,220,180,0.5)';
+  ctx.fillText(`/${total}`, 160, 66);
+
+  // 排行榜
+  const top = ranking().slice(0, 6);
+  const bx = VW - 210, by = 26;
+  ctx.font = '600 12px ui-monospace,SFMono-Regular,Menlo,monospace';
+  ctx.fillStyle = 'rgba(140,200,240,0.35)';
+  ctx.textAlign = 'left';
+  ctx.fillText('RANK', bx, by);
+  ctx.textAlign = 'right';
+  ctx.fillText('LEN', VW - 30, by);
+  for(let i=0;i<top.length;i++){
+    const s = top[i];
+    const yy = by + 22 + i * 20;
+    ctx.textAlign = 'left';
+    ctx.fillStyle = s.isPlayer ? '#8ce8ff' : `hsla(${s.hue},70%,68%,0.82)`;
+    ctx.font = s.isPlayer ? '700 13px ui-monospace,Menlo,monospace' : '500 13px ui-monospace,Menlo,monospace';
+    ctx.fillText(`${i+1}. ${s.name}`, bx, yy);
+    ctx.textAlign = 'right';
+    ctx.fillText(String(Math.floor(s.mass)), VW - 30, yy);
+  }
+
+  // 加速提示
+  if(me && !me.dead){
+    if(me.boost){
+      ctx.textAlign = 'center';
+      ctx.fillStyle = 'rgba(140,232,255,0.55)';
+      ctx.font = '600 12px ui-monospace,Menlo,monospace';
+      ctx.fillText('加速中 · 长度在掉', VW/2, VH - 26);
+    }
+  }
+  ctx.restore();
+}
+
+function drawMenu(){
+  ctx.save();
+  ctx.textAlign = 'center';
+  const g = ctx.createRadialGradient(VW/2, VH*0.38, 20, VW/2, VH*0.42, 460);
+  g.addColorStop(0, 'rgba(90,200,255,0.10)');
+  g.addColorStop(1, 'rgba(90,200,255,0)');
+  ctx.fillStyle = g; ctx.fillRect(0,0,VW,VH);
+
+  ctx.fillStyle = '#eafaff';
+  ctx.font = '800 68px -apple-system,"PingFang SC",sans-serif';
+  ctx.fillText('贪 吃 蛇 大 战', VW/2, VH*0.38 - 14);
+  ctx.fillStyle = 'rgba(150,210,245,0.6)';
+  ctx.font = '500 15px ui-monospace,Menlo,monospace';
+  ctx.fillText('S N A K E   R O Y A L E', VW/2, VH*0.38 + 26);
+
+  ctx.fillStyle = 'rgba(185,220,250,0.8)';
+  ctx.font = '400 16px -apple-system,"PingFang SC",sans-serif';
+  ctx.fillText('你的身体就是武器 —— 让别人撞上来，别自己去撞。', VW/2, VH*0.38 + 82);
+  ctx.fillStyle = 'rgba(150,195,235,0.5)';
+  ctx.font = '400 14px -apple-system,"PingFang SC",sans-serif';
+  ctx.fillText('鼠标控制方向　·　按住左键加速（掉长度）　·　R 重开', VW/2, VH*0.38 + 112);
+  ctx.fillText('吃光点变长，吃掉死掉的蛇，抢到场上最长', VW/2, VH*0.38 + 138);
+
+  const pulse = 0.55 + 0.45 * Math.sin(S.t * 3.2);
+  ctx.fillStyle = `rgba(150,232,255,${pulse})`;
+  ctx.font = '600 20px -apple-system,"PingFang SC",sans-serif';
+  ctx.fillText('点击开始', VW/2, VH*0.80);
+  ctx.restore();
+}
+
+function drawOver(){
+  ctx.save();
+  ctx.fillStyle = 'rgba(4,7,13,0.80)';
+  ctx.fillRect(0,0,VW,VH);
+  ctx.textAlign = 'center';
+
+  ctx.fillStyle = '#ff8f7a';
+  ctx.font = '800 54px -apple-system,"PingFang SC",sans-serif';
+  ctx.fillText('被 吃 掉 了', VW/2, VH*0.38);
+
+  const len = me ? Math.floor(me.mass) : 0;
+  const rank = myRank();
+  ctx.fillStyle = '#e8f6ff';
+  ctx.font = '700 26px -apple-system,"PingFang SC",sans-serif';
+  ctx.fillText(`长度 ${len}　·　击杀 ${me ? me.kills : 0}　·　最好名次 #${S.bestRank === 99 ? rank : S.bestRank}`, VW/2, VH*0.38 + 62);
+
+  ctx.fillStyle = 'rgba(160,205,240,0.62)';
+  ctx.font = '400 15px -apple-system,"PingFang SC",sans-serif';
+  ctx.fillText(`本局最长纪录 ${S.best}`, VW/2, VH*0.38 + 98);
+
+  const pulse = 0.55 + 0.45 * Math.sin(S.t * 3.4);
+  ctx.fillStyle = `rgba(150,232,255,${pulse})`;
+  ctx.font = '600 19px -apple-system,"PingFang SC",sans-serif';
+  ctx.fillText('点击 / 空格 再来一局', VW/2, VH*0.72);
+  ctx.restore();
+}
+
+function render(){
+  ctx.save();
+  if(S.shake > 0){
+    const s = S.shake * 8;
+    ctx.translate((Math.random()-0.5)*s, (Math.random()-0.5)*s);
+  }
+
+  if(S.mode === 'menu'){
+    drawArena();
+  } else {
+    drawArena();
+    ctx.save();
+    const z = S.cam.z;
+    ctx.translate(VW/2, VH/2);
+    ctx.scale(z, z);
+    ctx.translate(-S.cam.x, -S.cam.y);
+    drawPellets();
+    for(const s of snakes){ if(!s.isPlayer) drawSnake(s); }
+    if(me) drawSnake(me);
+    ctx.restore();
+
+    // 暗角
+    const vg = ctx.createRadialGradient(VW/2, VH/2, VH*0.36, VW/2, VH/2, VH*0.92);
+    vg.addColorStop(0, 'rgba(0,0,0,0)');
+    vg.addColorStop(1, 'rgba(0,0,0,0.5)');
+    ctx.fillStyle = vg;
+    ctx.fillRect(0,0,VW,VH);
+
+    // 上下压暗，保证 HUD 在蛇身上也看得清
+    const topG = ctx.createLinearGradient(0,0,0,150);
+    topG.addColorStop(0, 'rgba(4,8,14,0.62)');
+    topG.addColorStop(1, 'rgba(4,8,14,0)');
+    ctx.fillStyle = topG;
+    ctx.fillRect(0,0,VW,150);
+    const botG = ctx.createLinearGradient(0,VH-150,0,VH);
+    botG.addColorStop(0, 'rgba(4,8,14,0)');
+    botG.addColorStop(1, 'rgba(4,8,14,0.6)');
+    ctx.fillStyle = botG;
+    ctx.fillRect(0,VH-150,VW,150);
+
+    if(S.mode === 'play'){ drawHUD(); drawMinimap(); }
+  }
+  ctx.restore();
+
+  if(S.mode === 'menu') drawMenu();
+  else if(S.mode === 'over') drawOver();
+}
+
+/* ---------------- 主循环 ---------------- */
+let last = performance.now();
+function loop(now){
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  if(S.mode !== 'play') S.t += dt;
+  update(dt);
+  render();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+
+/* ---------------- 调试接口 ---------------- */
+window.__dbg = {
+  get S(){ return S; }, get snakes(){ return snakes; }, get pellets(){ return pellets; },
+  get me(){ return me; }, set me(v){ me = v; },
+  get kills(){ return me ? me.kills : 0; },
+  reset: resetWorld, update, render, step(n, dt){ for(let i=0;i<n;i++) update(dt || 1/60); render(); },
+  stepSilent(n, dt){ for(let i=0;i<n;i++) update(dt || 1/60); },
+  setMouse(x, y){ mouse.x = x; mouse.y = y; },
+  boost(v){ wantBoost = !!v; },
+  ranking, myRank, radius: radiusOf,
+  addPellet(x, y, m, hue){ pellets.push(makePellet(x, y, hue || 180, m || 3)); },
+  spawnBot(x, y, mass, ang){
+    const s = makeSnake({ name:'测试', hue:60, x, y });
+    if(ang !== undefined){ s.ang = ang; s.targetAng = ang; s.path.forEach((p,i) => { p.x = x - Math.cos(ang)*i*SPACING; p.y = y - Math.sin(ang)*i*SPACING; }); }
+    if(mass) { s.mass = mass; while(s.path.length < Math.floor(mass)) s.path.push({ x:s.x, y:s.y }); }
+    snakes.push(s); return s;
+  },
+  // 把一个测试蛇摊成一条直线，用来做撞身测试
+  layStraight(s, x, y, angDeg, len){
+    const a = angDeg * Math.PI / 180;
+    s.x = x; s.y = y; s.ang = a; s.targetAng = a;
+    s.path = [];
+    for(let i=0;i<len;i++) s.path.push({ x: x - Math.cos(a)*i*SPACING, y: y - Math.sin(a)*i*SPACING });
+    s.mass = len;
+    return s;
+  }
+};
+})();
+</script>
+</body>
+</html>

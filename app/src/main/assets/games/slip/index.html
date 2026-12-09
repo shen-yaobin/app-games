@@ -1,0 +1,882 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>暗渡 · SLIP</title>
+<style>
+  html,body{margin:0;height:100%;background:#04060b;overflow:hidden;
+    font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+    -webkit-tap-highlight-color:transparent;}
+  #wrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:radial-gradient(120% 90% at 50% 40%,#0a1020 0%,#04060b 70%);}
+  canvas{display:block;touch-action:none;}
+  #rot{display:none;position:fixed;inset:0;z-index:9;background:#04060b;color:#9fd4ff;
+    align-items:center;justify-content:center;flex-direction:column;gap:14px;
+    font-size:15px;letter-spacing:1px;}
+  #rot b{font-size:26px;font-weight:700;color:#e8f6ff;}
+  @media (orientation:portrait) and (max-width:900px){
+    #rot{display:flex;}
+  }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="c"></canvas></div>
+<div id="rot"><b>横过来玩</b>这个门厅是横的</div>
+<script>
+(() => {
+'use strict';
+
+const W = 960, H = 640;
+const PLAYER_R = 7;
+const cvs = document.getElementById('c');
+const ctx = cvs.getContext('2d');
+
+function fit(){
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  cvs.width = Math.round(W * dpr);
+  cvs.height = Math.round(H * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
+  // 用 3:2 的比例取窗口能容纳的最大尺寸，坐标映射才精确
+  const s = Math.min(innerWidth / W, innerHeight / H);
+  cvs.style.width = Math.round(W * s) + 'px';
+  cvs.style.height = Math.round(H * s) + 'px';
+}
+fit();
+addEventListener('resize', fit);
+addEventListener('orientationchange', fit);
+
+/* ---------------- 工具 ---------------- */
+const clamp = (v,a,b) => v < a ? a : v > b ? b : v;
+const TAU = Math.PI * 2;
+function angNorm(a){ while(a > Math.PI) a -= TAU; while(a < -Math.PI) a += TAU; return a; }
+function angDiff(a,b){ return angNorm(a - b); }
+function faceTo(o, target, dt, rate){
+  const d = angDiff(target, o.a);
+  const step = rate * dt;
+  o.a = angNorm(o.a + clamp(d, -step, step));
+}
+function dist(ax,ay,bx,by){ return Math.hypot(bx-ax, by-ay); }
+
+/* 线段与矩形是否相交（Liang-Barsky） */
+function segRect(x0,y0,x1,y1,r){
+  let t0 = 0, t1 = 1;
+  const dx = x1 - x0, dy = y1 - y0;
+  const p = [-dx, dx, -dy, dy];
+  const q = [x0 - r[0], r[0] + r[2] - x0, y0 - r[1], r[1] + r[3] - y0];
+  for(let i=0;i<4;i++){
+    if(p[i] === 0){ if(q[i] < 0) return false; }
+    else {
+      const t = q[i] / p[i];
+      if(p[i] < 0){ if(t > t1) return false; if(t > t0) t0 = t; }
+      else { if(t < t0) return false; if(t < t1) t1 = t; }
+    }
+  }
+  return t0 <= t1;
+}
+/* 射线与矩形，返回进入距离，未命中返回 null */
+function rayRect(ox,oy,dx,dy,r){
+  let tmin = 0, tmax = Infinity;
+  const ax = [ox, dx, r[0], r[0] + r[2]];
+  const ay = [oy, dy, r[1], r[1] + r[3]];
+  for(const [o,d,mn,mx] of [ax, ay]){
+    if(Math.abs(d) < 1e-9){ if(o < mn || o > mx) return null; }
+    else {
+      let t1 = (mn - o) / d, t2 = (mx - o) / d;
+      if(t1 > t2){ const tmp = t1; t1 = t2; t2 = tmp; }
+      if(t1 > tmin) tmin = t1;
+      if(t2 < tmax) tmax = t2;
+      if(tmin > tmax) return null;
+    }
+  }
+  return tmin > 0.0001 ? tmin : null;
+}
+
+/* ---------------- 关卡 ---------------- */
+const BORDER = 20;
+function allWalls(list){
+  const w = [
+    [0,0,W,BORDER],
+    [0,H-BORDER,W,BORDER],
+    [0,0,BORDER,H],
+    [W-BORDER,0,BORDER,H]
+  ];
+  for(const r of list) w.push(r);
+  return w;
+}
+
+const LEVELS = [
+  { name:'01 · 门厅', start:[70,70], exit:[900,90],
+    keys:[[470,100],[470,560],[880,560]],
+    walls:[[300,20,24,220],[300,380,24,240],[620,300,24,320]],
+    guards:[
+      { path:[[160,120],[160,540]], spd:60, fov:1.08, rng:250 },
+      { path:[[760,90],[860,300],[700,300]], spd:52, fov:0.96, rng:220 }
+    ] },
+
+  { name:'02 · 长廊', start:[70,110], exit:[900,560],
+    keys:[[480,110],[480,330],[480,540]],
+    walls:[[120,240,720,24],[120,420,720,24]],
+    guards:[
+      { path:[[840,150],[60,150]], spd:66, fov:1.00, rng:240 },
+      { path:[[60,330],[840,330]], spd:58, fov:1.00, rng:240 },
+      { path:[[300,540],[760,540]], spd:52, fov:1.00, rng:210 }
+    ] },
+
+  { name:'03 · 十字', start:[70,70], exit:[512,320],
+    keys:[[880,90],[880,560],[80,560]],
+    walls:[[440,20,24,230],[440,390,24,230],[200,300,200,24],[560,300,200,24]],
+    guards:[
+      { path:[[512,120],[512,520]], spd:70, fov:0.82, rng:260 },
+      { path:[[90,360],[390,360]], spd:60, fov:1.10, rng:230 },
+      { path:[[620,360],[870,360]], spd:60, fov:1.10, rng:230 }
+    ] },
+
+  { name:'04 · 仓库', start:[70,70], exit:[900,560],
+    keys:[[360,470],[770,90],[80,560]],
+    walls:[[180,140,120,120],[420,100,140,140],[680,160,120,180],
+           [160,380,140,130],[440,400,150,120],[720,430,130,130]],
+    guards:[
+      { path:[[300,320],[640,320]], spd:62, fov:1.05, rng:235 },
+      { path:[[880,80],[880,300]], spd:55, fov:1.00, rng:215 },
+      { path:[[320,570],[320,300]], spd:58, fov:1.00, rng:215 }
+    ] },
+
+  { name:'05 · 环', start:[70,70], exit:[880,560],
+    keys:[[480,330],[150,560],[840,120]],
+    walls:[[260,200,180,24],[500,200,200,24],[260,400,440,24],
+           [260,200,24,224],[676,200,24,224]],
+    guards:[
+      { path:[[120,120],[120,560],[840,560],[840,120]], spd:78, fov:0.95, rng:245 },
+      { path:[[320,300],[640,300]], spd:55, fov:1.05, rng:210 }
+    ] },
+
+  { name:'06 · 无光', start:[80,80], exit:[900,60],
+    keys:[[280,560],[520,100],[760,560]],
+    walls:[[160,120,24,300],[400,240,24,300],[640,120,24,300]],
+    guards:[
+      { path:[[240,80],[240,560]], spd:86, fov:0.90, rng:250 },
+      { path:[[480,200],[480,600]], spd:78, fov:0.90, rng:240 },
+      { path:[[720,80],[720,560]], spd:72, fov:0.90, rng:230 }
+    ] }
+];
+
+/* ---------------- 状态 ---------------- */
+const S = { mode:'menu', level:0, loop:1, t:0, shake:0, flash:0, msgT:0 };
+let walls = [], guards = [], keys = [], exitPt = {x:0,y:0}, player = null;
+let alertLv = 0, speedMul = 1, caughtBy = null;
+let mouse = { x:W/2, y:H/2 }, mouseActive = false;
+let keysDown = {};
+
+function startLevel(i){
+  if(i >= LEVELS.length){ i = 0; S.loop++; }
+  S.level = i;
+  const L = LEVELS[i];
+  walls = allWalls(L.walls);
+  guards = L.guards.map((g, idx) => ({
+    x:g.path[0][0], y:g.path[0][1], a:0,
+    path:g.path, wi:1 % g.path.length,
+    spd:g.spd * speedMul, fov:g.fov, rng:g.rng,
+    mode:'patrol', dwell:0, base:0, phase:idx * 1.7,
+    lx:g.path[0][0], ly:g.path[0][1], searchT:0, saw:false
+  }));
+  for(const g of guards){
+    const t = g.path[g.wi];
+    g.a = Math.atan2(t[1]-g.y, t[0]-g.x);
+    g.base = g.a;
+  }
+  keys = L.keys.map(p => ({ x:p[0], y:p[1], got:false, pop:0 }));
+  exitPt = { x:L.exit[0], y:L.exit[1], open:false };
+  player = { x:L.start[0], y:L.start[1], vx:0, vy:0,
+             dashT:0, dashCd:0, trail:[], alive:true };
+  mouse = { x:L.start[0] + 40, y:L.start[1] };
+  mouseActive = false;
+  alertLv = 0; caughtBy = null; S.t = 0; S.shake = 0; S.flash = 0;
+  S.mode = 'play';
+  S.msgT = 2.2;
+}
+function resetLoop(){ S.loop = 1; speedMul = 1; startLevel(0); }
+function restartLevel(){
+  speedMul = 1 + 0.12 * (S.loop - 1);
+  startLevel(S.level);
+}
+
+/* ---------------- 音频 ---------------- */
+let AC = null;
+function audio(){
+  if(AC) return AC;
+  try { AC = new (window.AudioContext || window.webkitAudioContext)(); } catch(e){ AC = null; }
+  return AC;
+}
+function tone(f0, f1, dur, type, vol){
+  const ac = audio(); if(!ac) return;
+  const o = ac.createOscillator(), g = ac.createGain();
+  o.type = type || 'sine';
+  o.frequency.setValueAtTime(f0, ac.currentTime);
+  o.frequency.exponentialRampToValueAtTime(Math.max(30, f1), ac.currentTime + dur);
+  g.gain.setValueAtTime(0.0001, ac.currentTime);
+  g.gain.exponentialRampToValueAtTime(vol || 0.16, ac.currentTime + 0.012);
+  g.gain.exponentialRampToValueAtTime(0.0001, ac.currentTime + dur);
+  o.connect(g); g.connect(ac.destination);
+  o.start(); o.stop(ac.currentTime + dur + 0.02);
+}
+
+/* ---------------- 输入 ---------------- */
+function toLogical(clientX, clientY){
+  const r = cvs.getBoundingClientRect();
+  return { x:(clientX - r.left) / r.width * W, y:(clientY - r.top) / r.height * H };
+}
+addEventListener('mousemove', e => {
+  const p = toLogical(e.clientX, e.clientY);
+  mouse.x = clamp(p.x, 0, W); mouse.y = clamp(p.y, 0, H);
+  mouseActive = true;
+});
+function primaryDown(){
+  if(S.mode === 'menu'){ startLevel(0); return; }
+  if(S.mode === 'caught'){ restartLevel(); return; }
+  if(S.mode === 'clear'){
+    if(S.level + 1 >= LEVELS.length){ S.loop++; speedMul = 1 + 0.12*(S.loop-1); startLevel(0); }
+    else startLevel(S.level + 1);
+    return;
+  }
+  if(S.mode === 'play') tryDash();
+}
+addEventListener('mousedown', e => { if(e.button === 0) primaryDown(); });
+addEventListener('touchstart', e => {
+  if(e.touches.length){
+    const t = e.touches[0], p = toLogical(t.clientX, t.clientY);
+    mouse.x = p.x; mouse.y = p.y; mouseActive = true;
+  }
+  primaryDown();
+  e.preventDefault();
+}, { passive:false });
+addEventListener('touchmove', e => {
+  if(e.touches.length){
+    const t = e.touches[0], p = toLogical(t.clientX, t.clientY);
+    mouse.x = p.x; mouse.y = p.y; mouseActive = true;
+  }
+  e.preventDefault();
+}, { passive:false });
+
+addEventListener('keydown', e => {
+  keysDown[e.key.toLowerCase()] = true;
+  if(e.key === 'Shift'){ if(S.mode === 'play') tryDash(); }
+  if(e.key === ' ' || e.key === 'Enter'){
+    if(S.mode !== 'play'){ primaryDown(); e.preventDefault(); }
+  }
+  if(e.key === 'r' || e.key === 'R'){ if(S.mode === 'play' || S.mode === 'caught') restartLevel(); }
+  if(['ArrowUp','ArrowDown','ArrowLeft','ArrowRight',' '].includes(e.key)) e.preventDefault();
+});
+addEventListener('keyup', e => { keysDown[e.key.toLowerCase()] = false; });
+
+function tryDash(){
+  const p = player;
+  if(!p || p.dashCd > 0) return;
+  let dx = 0, dy = 0;
+  if(mouseActive){ dx = mouse.x - p.x; dy = mouse.y - p.y; }
+  else {
+    if(keysDown['a'] || keysDown['arrowleft']) dx -= 1;
+    if(keysDown['d'] || keysDown['arrowright']) dx += 1;
+    if(keysDown['w'] || keysDown['arrowup']) dy -= 1;
+    if(keysDown['s'] || keysDown['arrowdown']) dy += 1;
+  }
+  const d = Math.hypot(dx, dy);
+  if(d < 1) return;
+  p.vx = dx / d * 560; p.vy = dy / d * 560;
+  p.dashT = 0.15; p.dashCd = 1.05;
+  tone(680, 320, 0.10, 'triangle', 0.10);
+  // 冲刺有声：附近的守卫会去查看
+  for(const g of guards){
+    if(dist(g.x, g.y, p.x, p.y) < 260){
+      g.lx = p.x; g.ly = p.y;
+      if(g.mode !== 'chase'){ g.mode = 'chase'; g.searchT = 1.6; }
+    }
+  }
+}
+
+/* ---------------- 视线 ---------------- */
+function blocked(x0,y0,x1,y1){
+  for(const w of walls) if(segRect(x0,y0,x1,y1,w)) return true;
+  return false;
+}
+function conePoly(g){
+  const N = 42;
+  const a0 = g.a - g.fov/2, a1 = g.a + g.fov/2;
+  const pts = [[g.x, g.y]];
+  for(let i=0;i<=N;i++){
+    const ang = a0 + (a1 - a0) * i / N;
+    const dx = Math.cos(ang), dy = Math.sin(ang);
+    let t = g.rng;
+    for(const w of walls){
+      const tt = rayRect(g.x, g.y, dx, dy, w);
+      if(tt !== null && tt < t) t = tt;
+    }
+    pts.push([g.x + dx * t, g.y + dy * t]);
+  }
+  return pts;
+}
+function inCone(g, x, y){
+  const d = dist(g.x, g.y, x, y);
+  if(d > g.rng || d < 0.001) return false;
+  if(Math.abs(angDiff(Math.atan2(y - g.y, x - g.x), g.a)) > g.fov/2) return false;
+  return !blocked(g.x, g.y, x, y);
+}
+
+/* ---------------- 物理 ---------------- */
+function resolveCircle(p){
+  for(const w of walls){
+    const cx = clamp(p.x, w[0], w[0] + w[2]);
+    const cy = clamp(p.y, w[1], w[1] + w[3]);
+    let dx = p.x - cx, dy = p.y - cy;
+    let d = Math.hypot(dx, dy);
+    if(d < PLAYER_R){
+      if(d < 0.0001){
+        // 圆心在矩形内：沿最近边推出
+        const cands = [
+          [p.x - w[0], -1, 0], [w[0] + w[2] - p.x, 1, 0],
+          [p.y - w[1], 0, -1], [w[1] + w[3] - p.y, 0, 1]
+        ].sort((a,b) => a[0] - b[0]);
+        const c = cands[0];
+        p.x += c[1] * (c[0] + PLAYER_R);
+        p.y += c[2] * (c[0] + PLAYER_R);
+        if(c[1]) p.vx = 0; else p.vy = 0;
+      } else {
+        const push = (PLAYER_R - d);
+        p.x += dx / d * push; p.y += dy / d * push;
+        const nx = dx / d, ny = dy / d;
+        const vn = p.vx * nx + p.vy * ny;
+        if(vn < 0){ p.vx -= vn * nx; p.vy -= vn * ny; }
+      }
+    }
+  }
+}
+
+/* ---------------- 更新 ---------------- */
+function update(dt){
+  dt = Math.min(dt, 0.033);
+  S.shake = Math.max(0, S.shake - dt * 2.6);
+  S.flash = Math.max(0, S.flash - dt * 2.2);
+  S.msgT = Math.max(0, S.msgT - dt);
+  if(S.mode !== 'play') return;
+
+  S.t += dt;
+  const p = player;
+
+  // 目标点：鼠标优先，否则键盘方向
+  let tx = p.x, ty = p.y, moving = false;
+  let kx = 0, ky = 0;
+  if(keysDown['a'] || keysDown['arrowleft']) kx -= 1;
+  if(keysDown['d'] || keysDown['arrowright']) kx += 1;
+  if(keysDown['w'] || keysDown['arrowup']) ky -= 1;
+  if(keysDown['s'] || keysDown['arrowdown']) ky += 1;
+  if(kx || ky){
+    tx = p.x + kx * 100; ty = p.y + ky * 100; moving = true;
+  } else if(mouseActive){
+    tx = mouse.x; ty = mouse.y;
+    moving = dist(p.x, p.y, tx, ty) > 5;
+  }
+
+  // 速度
+  if(p.dashT > 0){
+    p.dashT -= dt;
+  } else {
+    let dvx = 0, dvy = 0;
+    if(moving){
+      const d = Math.hypot(tx - p.x, ty - p.y) || 1;
+      const sp = 172;
+      dvx = (tx - p.x) / d * sp;
+      dvy = (ty - p.y) / d * sp;
+    }
+    const k = Math.min(1, dt * 12);
+    p.vx += (dvx - p.vx) * k;
+    p.vy += (dvy - p.vy) * k;
+  }
+  p.x += p.vx * dt; p.y += p.vy * dt;
+  resolveCircle(p);
+  p.x = clamp(p.x, PLAYER_R, W - PLAYER_R);
+  p.y = clamp(p.y, PLAYER_R, H - PLAYER_R);
+  p.dashCd = Math.max(0, p.dashCd - dt);
+
+  // 拖尾
+  p.trail.push({ x:p.x, y:p.y, t:0 });
+  if(p.trail.length > 16) p.trail.shift();
+  for(const t of p.trail) t.t += dt;
+
+  // 守卫
+  let seenBy = 0;
+  for(const g of guards){
+    let saw = false;
+    if(inCone(g, p.x, p.y)){
+      saw = true; seenBy++;
+      g.lx = p.x; g.ly = p.y;
+      if(g.mode !== 'chase'){ g.mode = 'chase'; g.searchT = 2.4; tone(180, 120, 0.16, 'square', 0.06); }
+      g.searchT = 2.4;
+    }
+    g.saw = saw;
+
+    if(g.mode === 'chase'){
+      const dx = g.lx - g.x, dy = g.ly - g.y, d = Math.hypot(dx, dy);
+      if(d > 3){
+        faceTo(g, Math.atan2(dy, dx), dt, 6.5);
+        const sp = g.spd * 1.55;
+        g.x += dx / d * sp * dt;
+        g.y += dy / d * sp * dt;
+      } else if(!saw){
+        g.searchT -= dt;
+        g.a = angNorm(g.a + dt * 1.5);
+        if(g.searchT <= 0){
+          g.mode = 'patrol';
+          let best = 0, bd = Infinity;
+          for(let i=0;i<g.path.length;i++){
+            const dd = dist(g.x, g.y, g.path[i][0], g.path[i][1]);
+            if(dd < bd){ bd = dd; best = i; }
+          }
+          g.wi = best; g.dwell = 0; g.base = g.a;
+        }
+      }
+    } else {
+      // 巡逻
+      if(g.dwell > 0){
+        g.dwell -= dt;
+        g.a = angNorm(g.base + Math.sin(S.t * 2.5 + g.phase) * 0.66);
+      } else {
+        const wp = g.path[g.wi];
+        const dx = wp[0] - g.x, dy = wp[1] - g.y, d = Math.hypot(dx, dy);
+        if(d < 3){
+          g.dwell = 0.55;
+          g.base = g.a;
+          g.wi = (g.wi + 1) % g.path.length;
+        } else {
+          faceTo(g, Math.atan2(dy, dx), dt, 5.0);
+          const sp = g.spd;
+          g.x += dx / d * sp * dt;
+          g.y += dy / d * sp * dt;
+        }
+      }
+    }
+
+    // 贴身即被抓
+    if(dist(g.x, g.y, p.x, p.y) < 17){
+      caughtBy = g; die();
+      return;
+    }
+  }
+
+  // 警戒条
+  if(seenBy > 0) alertLv = Math.min(1, alertLv + dt * (1.05 + 0.55 * (seenBy - 1)));
+  else alertLv = Math.max(0, alertLv - dt * 0.62);
+  if(alertLv >= 1){ caughtBy = guards.find(g => g.saw) || guards[0]; die(); return; }
+
+  // 拾取
+  for(const k of keys){
+    if(k.got) continue;
+    if(dist(p.x, p.y, k.x, k.y) < 17){
+      k.got = true; k.pop = 1;
+      tone(520, 900, 0.14, 'sine', 0.13);
+      if(keys.every(x => x.got)){
+        exitPt.open = true;
+        tone(320, 660, 0.22, 'triangle', 0.12);
+        setTimeout(() => tone(660, 980, 0.18, 'sine', 0.09), 130);
+      }
+    }
+    if(k.pop > 0) k.pop = Math.max(0, k.pop - dt * 2.4);
+  }
+
+  // 出口
+  if(exitPt.open && dist(p.x, p.y, exitPt.x, exitPt.y) < 22){
+    S.mode = 'clear';
+    tone(440, 880, 0.30, 'sine', 0.14);
+    setTimeout(() => tone(660, 1320, 0.26, 'sine', 0.10), 150);
+  }
+}
+
+function die(){
+  S.mode = 'caught';
+  alertLv = 1;
+  S.shake = 1; S.flash = 1;
+  tone(150, 60, 0.55, 'sawtooth', 0.18);
+}
+
+/* ---------------- 绘制 ---------------- */
+function drawFloor(){
+  const g = ctx.createLinearGradient(0,0,0,H);
+  g.addColorStop(0, '#080d17');
+  g.addColorStop(1, '#05080f');
+  ctx.fillStyle = g;
+  ctx.fillRect(0,0,W,H);
+
+  ctx.strokeStyle = 'rgba(80,120,170,0.055)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  for(let x=40; x<W; x+=40){ ctx.moveTo(x, 0); ctx.lineTo(x, H); }
+  for(let y=40; y<H; y+=40){ ctx.moveTo(0, y); ctx.lineTo(W, y); }
+  ctx.stroke();
+}
+
+function drawCones(){
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  for(const g of guards){
+    const poly = conePoly(g);
+    const chase = g.mode === 'chase';
+    const c = chase ? [255,96,84] : [255,205,145];
+    const grad = ctx.createRadialGradient(g.x, g.y, 8, g.x, g.y, g.rng);
+    grad.addColorStop(0,    `rgba(${c[0]},${c[1]},${c[2]},${chase ? 0.34 : 0.28})`);
+    grad.addColorStop(0.45, `rgba(${c[0]},${c[1]},${c[2]},0.13)`);
+    grad.addColorStop(1,    `rgba(${c[0]},${c[1]},${c[2]},0)`);
+    ctx.beginPath();
+    ctx.moveTo(poly[0][0], poly[0][1]);
+    for(let i=1;i<poly.length;i++) ctx.lineTo(poly[i][0], poly[i][1]);
+    ctx.closePath();
+    ctx.fillStyle = grad;
+    ctx.fill();
+
+    // 视线边缘
+    ctx.strokeStyle = `rgba(${c[0]},${c[1]},${c[2]},${chase ? 0.28 : 0.13})`;
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawWalls(){
+  for(const w of walls){
+    const x = w[0], y = w[1], ww = w[2], hh = w[3];
+    ctx.fillStyle = '#131a28';
+    ctx.fillRect(x, y, ww, hh);
+    ctx.fillStyle = 'rgba(120,160,220,0.10)';
+    ctx.fillRect(x, y, ww, 3);
+    ctx.strokeStyle = 'rgba(110,150,210,0.20)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(x + 0.5, y + 0.5, ww - 1, hh - 1);
+  }
+}
+
+function drawKeys(){
+  for(const k of keys){
+    if(k.got) continue;
+    const pulse = 0.6 + 0.4 * Math.sin(S.t * 3.4 + k.x * 0.01);
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    const g = ctx.createRadialGradient(k.x, k.y, 1, k.x, k.y, 34);
+    g.addColorStop(0, `rgba(120,220,255,${0.42 * pulse})`);
+    g.addColorStop(1, 'rgba(120,220,255,0)');
+    ctx.fillStyle = g;
+    ctx.beginPath(); ctx.arc(k.x, k.y, 34, 0, TAU); ctx.fill();
+    ctx.restore();
+
+    ctx.save();
+    ctx.translate(k.x, k.y);
+    ctx.rotate(S.t * 1.6);
+    ctx.strokeStyle = '#9fe6ff';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(0, -9); ctx.lineTo(6, 0); ctx.lineTo(0, 9); ctx.lineTo(-6, 0);
+    ctx.closePath();
+    ctx.stroke();
+    ctx.restore();
+  }
+}
+
+function drawExit(){
+  const e = exitPt;
+  const open = e.open;
+  const pulse = 0.5 + 0.5 * Math.sin(S.t * 4);
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  const g = ctx.createRadialGradient(e.x, e.y, 2, e.x, e.y, 46);
+  g.addColorStop(0, open ? `rgba(90,255,190,${0.36 + 0.18 * pulse})` : 'rgba(255,110,90,0.10)');
+  g.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.arc(e.x, e.y, 46, 0, TAU); ctx.fill();
+  ctx.restore();
+
+  ctx.strokeStyle = open ? '#66ffc2' : 'rgba(255,120,100,0.55)';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.arc(e.x, e.y, 15, 0, TAU);
+  ctx.stroke();
+  if(!open){
+    ctx.beginPath();
+    ctx.moveTo(e.x - 5, e.y + 4); ctx.lineTo(e.x, e.y + 9); ctx.lineTo(e.x + 5, e.y + 4);
+    ctx.stroke();
+  } else {
+    ctx.fillStyle = 'rgba(102,255,194,0.16)';
+    ctx.beginPath(); ctx.arc(e.x, e.y, 15, 0, TAU); ctx.fill();
+  }
+}
+
+function drawPlayer(){
+  const p = player;
+  if(!p) return;
+  // 拖尾
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  for(let i=0;i<p.trail.length;i++){
+    const t = p.trail[i], a = (i / p.trail.length) * 0.30;
+    ctx.fillStyle = `rgba(130,220,255,${a})`;
+    ctx.beginPath(); ctx.arc(t.x, t.y, 3.2, 0, TAU); ctx.fill();
+  }
+  const g = ctx.createRadialGradient(p.x, p.y, 1, p.x, p.y, 30);
+  g.addColorStop(0, 'rgba(150,235,255,0.55)');
+  g.addColorStop(1, 'rgba(150,235,255,0)');
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.arc(p.x, p.y, 30, 0, TAU); ctx.fill();
+  ctx.restore();
+
+  ctx.fillStyle = '#eafcff';
+  ctx.beginPath(); ctx.arc(p.x, p.y, PLAYER_R, 0, TAU); ctx.fill();
+  ctx.strokeStyle = 'rgba(120,220,255,0.85)';
+  ctx.lineWidth = 1.6;
+  ctx.beginPath(); ctx.arc(p.x, p.y, PLAYER_R + 2.5, 0, TAU); ctx.stroke();
+
+  // 冲刺冷却环
+  if(p.dashCd > 0){
+    const r = 1 - p.dashCd / 1.05;
+    ctx.strokeStyle = 'rgba(120,220,255,0.35)';
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, PLAYER_R + 7, -Math.PI/2, -Math.PI/2 + TAU * r);
+    ctx.stroke();
+  }
+}
+
+function drawGuard(g){
+  const chase = g.mode === 'chase';
+  ctx.save();
+  ctx.fillStyle = chase ? '#ff6a5c' : '#ffcf8a';
+  ctx.beginPath(); ctx.arc(g.x, g.y, 6, 0, TAU); ctx.fill();
+  ctx.strokeStyle = chase ? 'rgba(255,106,92,0.55)' : 'rgba(255,207,138,0.45)';
+  ctx.lineWidth = 1.4;
+  ctx.beginPath(); ctx.arc(g.x, g.y, 9.5, 0, TAU); ctx.stroke();
+
+  // 朝向小三角
+  const ax = g.x + Math.cos(g.a) * 12, ay = g.y + Math.sin(g.a) * 12;
+  ctx.fillStyle = chase ? 'rgba(255,106,92,0.9)' : 'rgba(255,207,138,0.85)';
+  ctx.beginPath();
+  ctx.arc(ax, ay, 2.2, 0, TAU);
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawHUD(){
+  ctx.save();
+  ctx.font = '600 14px ui-monospace,SFMono-Regular,Menlo,monospace';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = 'rgba(150,190,230,0.55)';
+  ctx.textAlign = 'left';
+  ctx.fillText(LEVELS[S.level].name + (S.loop > 1 ? `  ×${S.loop}` : ''), 34, 34);
+
+  const got = keys.filter(k => k.got).length;
+  ctx.textAlign = 'right';
+  ctx.fillStyle = exitPt.open ? '#66ffc2' : 'rgba(150,190,230,0.55)';
+  ctx.fillText(`信 ${got}/${keys.length}`, W - 34, 34);
+
+  // 警戒条
+  if(alertLv > 0.02){
+    const bw = 260, bx = (W - bw) / 2, by = 22, bh = 5;
+    ctx.fillStyle = 'rgba(255,255,255,0.09)';
+    ctx.fillRect(bx, by, bw, bh);
+    const a = alertLv;
+    ctx.fillStyle = `rgba(${255},${Math.round(190 - 150 * a)},${Math.round(120 - 100 * a)},0.92)`;
+    ctx.fillRect(bx, by, bw * a, bh);
+    ctx.strokeStyle = 'rgba(255,120,100,0.35)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(bx - 0.5, by - 0.5, bw + 1, bh + 1);
+  }
+
+  ctx.textAlign = 'left';
+  ctx.font = '500 12px ui-monospace,SFMono-Regular,Menlo,monospace';
+  ctx.fillStyle = 'rgba(140,175,215,0.30)';
+  ctx.fillText('移动 鼠标 / WASD    冲刺 Shift 或左键    R 重来', 34, H - 30);
+  ctx.restore();
+}
+
+function drawVignette(){
+  const g = ctx.createRadialGradient(W/2, H/2, H*0.34, W/2, H/2, H*0.86);
+  g.addColorStop(0, 'rgba(0,0,0,0)');
+  g.addColorStop(1, 'rgba(0,0,0,0.55)');
+  ctx.fillStyle = g;
+  ctx.fillRect(0,0,W,H);
+
+  if(alertLv > 0.15){
+    const a = (alertLv - 0.15) / 0.85 * (0.35 + 0.25 * Math.sin(S.t * 9));
+    const g2 = ctx.createRadialGradient(W/2, H/2, H*0.30, W/2, H/2, H*0.9);
+    g2.addColorStop(0, 'rgba(255,40,30,0)');
+    g2.addColorStop(1, `rgba(255,40,30,${Math.max(0,a)})`);
+    ctx.fillStyle = g2;
+    ctx.fillRect(0,0,W,H);
+  }
+}
+
+function centerText(main, sub, sub2){
+  ctx.save();
+  ctx.textAlign = 'center';
+  ctx.fillStyle = 'rgba(3,6,12,0.82)';
+  ctx.fillRect(0,0,W,H);
+
+  ctx.fillStyle = '#e8f6ff';
+  ctx.font = '700 54px -apple-system,"PingFang SC",sans-serif';
+  ctx.fillText(main, W/2, H/2 - 42);
+
+  ctx.fillStyle = 'rgba(160,200,240,0.72)';
+  ctx.font = '400 17px -apple-system,"PingFang SC",sans-serif';
+  if(sub) ctx.fillText(sub, W/2, H/2 + 18);
+  if(sub2){
+    ctx.fillStyle = 'rgba(160,200,240,0.45)';
+    ctx.font = '400 14px -apple-system,"PingFang SC",sans-serif';
+    ctx.fillText(sub2, W/2, H/2 + 50);
+  }
+  ctx.restore();
+}
+
+function drawMenu(){
+  ctx.save();
+  ctx.textAlign = 'center';
+
+  const g = ctx.createRadialGradient(W/2, H*0.38, 20, W/2, H*0.42, 420);
+  g.addColorStop(0, 'rgba(90,190,255,0.10)');
+  g.addColorStop(1, 'rgba(90,190,255,0)');
+  ctx.fillStyle = g;
+  ctx.fillRect(0,0,W,H);
+
+  ctx.fillStyle = '#eaf8ff';
+  ctx.font = '800 82px -apple-system,"PingFang SC",sans-serif';
+  ctx.fillText('暗 渡', W/2, H*0.40 - 20);
+  ctx.fillStyle = 'rgba(150,200,240,0.62)';
+  ctx.font = '500 16px ui-monospace,SFMono-Regular,Menlo,monospace';
+  ctx.fillText('S  L  I  P', W/2, H*0.40 + 18);
+
+  ctx.fillStyle = 'rgba(180,215,250,0.78)';
+  ctx.font = '400 16px -apple-system,"PingFang SC",sans-serif';
+  ctx.fillText('守卫的视线会被柱子挡住 —— 影子就是路。', W/2, H*0.40 + 78);
+  ctx.fillStyle = 'rgba(150,190,230,0.5)';
+  ctx.font = '400 14px -apple-system,"PingFang SC",sans-serif';
+  ctx.fillText('手感：鼠标移动 / WASD　·　冲刺 Shift 或左键（有声音，会引来守卫）　·　R 重来', W/2, H*0.40 + 112);
+  ctx.fillText('目标：偷走三封信，后门才会打开。被发现不要紧，别让警戒条满。', W/2, H*0.40 + 138);
+
+  const pulse = 0.55 + 0.45 * Math.sin(S.t * 3.2);
+  ctx.fillStyle = `rgba(140,225,255,${pulse})`;
+  ctx.font = '600 20px -apple-system,"PingFang SC",sans-serif';
+  ctx.fillText('点击开始', W/2, H*0.80);
+  ctx.restore();
+}
+
+function render(){
+  ctx.save();
+  if(S.shake > 0){
+    const s = S.shake * 7;
+    ctx.translate((Math.random() - 0.5) * s, (Math.random() - 0.5) * s);
+  }
+  drawFloor();
+  if(S.mode !== 'menu'){
+    drawCones();
+    drawWalls();
+    drawExit();
+    drawKeys();
+    drawPlayer();
+    for(const g of guards) drawGuard(g);
+    drawHUD();
+  }
+  ctx.restore();
+  drawVignette();
+
+  if(S.flash > 0){
+    ctx.fillStyle = `rgba(255,70,50,${S.flash * 0.42})`;
+    ctx.fillRect(0,0,W,H);
+  }
+
+  if(S.mode === 'menu') drawMenu();
+  else if(S.mode === 'caught') centerText('被 发 现 了', `第 ${S.level + 1} 关 · 再来一次`, '点击 / 空格 重来　·　R 也行');
+  else if(S.mode === 'clear'){
+    const last = S.level + 1 >= LEVELS.length;
+    centerText(last ? '全 部 通 过' : '通 过',
+      last ? `一圈走完${S.loop > 1 ? `，第 ${S.loop} 轮` : ''} —— 下一步会更亮也更凶` : LEVELS[S.level].name,
+      last ? '点击开始下一轮' : '点击 / 空格 继续　·　下一关：' + LEVELS[S.level + 1].name);
+  }
+}
+
+/* ---------------- 主循环 ---------------- */
+let lastT = performance.now();
+function loop(now){
+  const dt = Math.min(0.05, (now - lastT) / 1000);
+  lastT = now;
+  if(S.mode === 'menu'){ S.t += dt; }
+  update(dt);
+  render();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+
+/* ---------------- 调试接口 ---------------- */
+function validate(){
+  const out = [];
+  const CS = 8;
+  const inWall = (ws, x, y, pad) => ws.some(w =>
+    x > w[0] - pad && x < w[0] + w[2] + pad && y > w[1] - pad && y < w[1] + w[3] + pad);
+
+  for(let li=0; li<LEVELS.length; li++){
+    const L = LEVELS[li], ws = allWalls(L.walls), tag = `L${li+1}`;
+    if(inWall(ws, L.start[0], L.start[1], PLAYER_R)) out.push(`${tag} 出生点在墙里`);
+    if(inWall(ws, L.exit[0], L.exit[1], 8)) out.push(`${tag} 出口在墙里`);
+    for(const k of L.keys) if(inWall(ws, k[0], k[1], 8)) out.push(`${tag} 信 ${k} 在墙里`);
+    for(let gi=0; gi<L.guards.length; gi++){
+      const p = L.guards[gi].path;
+      for(let i=0;i<p.length;i++){
+        if(inWall(ws, p[i][0], p[i][1], 4)) out.push(`${tag} 守卫${gi} 路点${i} 在墙里`);
+        const q = p[(i+1) % p.length];
+        const n = Math.ceil(dist(p[i][0],p[i][1],q[0],q[1]) / 6);
+        for(let s=0;s<=n;s++){
+          const x = p[i][0] + (q[0]-p[i][0])*s/n, y = p[i][1] + (q[1]-p[i][1])*s/n;
+          if(inWall(ws, x, y, 3)){ out.push(`${tag} 守卫${gi} 巡逻线穿墙 @${Math.round(x)},${Math.round(y)}`); break; }
+        }
+      }
+    }
+
+    // 可达性
+    const cols = Math.ceil(W / CS), rows = Math.ceil(H / CS);
+    const pass = new Uint8Array(cols * rows);
+    for(let cy=0; cy<rows; cy++) for(let cx=0; cx<cols; cx++){
+      const x = cx*CS + CS/2, y = cy*CS + CS/2;
+      pass[cy*cols + cx] = (!inWall(ws, x, y, PLAYER_R) && x < W && y < H) ? 1 : 0;
+    }
+    const seen = new Uint8Array(cols * rows);
+    const sx = Math.floor(L.start[0]/CS), sy = Math.floor(L.start[1]/CS);
+    const stack = [[sx, sy]];
+    seen[sy*cols + sx] = 1;
+    while(stack.length){
+      const [cx, cy] = stack.pop();
+      for(const [dx, dy] of [[1,0],[-1,0],[0,1],[0,-1]]){
+        const nx = cx + dx, ny = cy + dy;
+        if(nx < 0 || ny < 0 || nx >= cols || ny >= rows) continue;
+        const id = ny*cols + nx;
+        if(seen[id] || !pass[id]) continue;
+        seen[id] = 1; stack.push([nx, ny]);
+      }
+    }
+    const reach = (x, y) => seen[Math.floor(y/CS)*cols + Math.floor(x/CS)] === 1;
+    for(const k of L.keys) if(!reach(k[0], k[1])) out.push(`${tag} 信 ${k} 走不到`);
+    if(!reach(L.exit[0], L.exit[1])) out.push(`${tag} 出口走不到`);
+  }
+  return out;
+}
+
+window.__dbg = {
+  get S(){ return S; }, get player(){ return player; }, get guards(){ return guards; },
+  get keys(){ return keys; }, get exit(){ return exitPt; }, get walls(){ return walls; },
+  get alert(){ return alertLv; }, set alert(v){ alertLv = v; },
+  get mouse(){ return mouse; },
+  setMouse(x, y){ mouse.x = x; mouse.y = y; mouseActive = true; },
+  startLevel, restartLevel, resetLoop, validate, inCone, blocked, update,
+  step(n, dt){ for(let i=0;i<n;i++) update(dt || 1/60); render(); },
+  stepSilent(n, dt){ for(let i=0;i<n;i++) update(dt || 1/60); },
+  render,
+  dash: tryDash,
+  keyDown(k){ keysDown[k] = true; }, keyUp(k){ keysDown[k] = false; },
+  teleport(x, y){ if(player){ player.x = x; player.y = y; player.vx = 0; player.vy = 0; } }
+};
+})();
+</script>
+</body>
+</html>

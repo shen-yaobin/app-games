@@ -1,0 +1,1238 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>回礼 · COUNTERSHOT</title>
+<style>
+  :root{
+    --bg:#07090c;
+    --ink:#e9f2f7;
+    --cyan:#5ee6d8;
+    --red:#ff4d5a;
+  }
+  *{box-sizing:border-box;}
+  html,body{height:100%;margin:0;background:var(--bg);overflow:hidden;}
+  body{
+    font-family:"PingFang SC","Hiragino Sans GB","Microsoft YaHei",-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+    -webkit-font-smoothing:antialiased;
+    color:var(--ink);
+    user-select:none;
+    -webkit-user-select:none;
+    -webkit-tap-highlight-color:transparent;
+    touch-action:none;
+    background:
+      radial-gradient(1200px 700px at 50% 0%, rgba(94,230,216,.06), transparent 60%),
+      radial-gradient(900px 600px at 50% 110%, rgba(255,77,90,.05), transparent 60%),
+      var(--bg);
+  }
+  #stage{
+    position:absolute;inset:0;
+    display:flex;align-items:center;justify-content:center;
+    padding:16px;
+  }
+  canvas{
+    display:block;
+    border-radius:14px;
+    box-shadow:
+      0 0 0 1px rgba(255,255,255,.07),
+      0 30px 80px -20px rgba(0,0,0,.9),
+      0 0 120px -40px rgba(94,230,216,.35);
+    cursor:crosshair;
+  }
+</style>
+</head>
+<body>
+<div id="stage"><canvas id="game"></canvas></div>
+<script>
+(function(){
+'use strict';
+
+/* ============================================================
+   回礼 · COUNTERSHOT
+   移动 = 时间流动；停下 = 世界几近静止。
+   你不开枪，你只把子弹原路弹回去。
+   ============================================================ */
+
+var W = 960, H = 600, PAD = 34;
+var SHIELD_R = 42, SHIELD_HALF = 0.95;   // 护盾半径与半角（弧度）
+
+var canvas = document.getElementById('game');
+var ctx = canvas.getContext('2d');
+var viewScale = 1, dpr = 1;
+
+function resize(){
+  dpr = Math.min(2, window.devicePixelRatio || 1);
+  var stage = document.getElementById('stage');
+  var availW = Math.max(300, stage.clientWidth - 32);
+  var availH = Math.max(220, stage.clientHeight - 32);
+  viewScale = Math.min(availW / W, availH / H);
+  canvas.style.width = Math.round(W * viewScale) + 'px';
+  canvas.style.height = Math.round(H * viewScale) + 'px';
+  canvas.width = Math.round(W * viewScale * dpr);
+  canvas.height = Math.round(H * viewScale * dpr);
+  ctx.setTransform(viewScale * dpr, 0, 0, viewScale * dpr, 0, 0);
+}
+window.addEventListener('resize', resize);
+
+function toLogical(cx, cy){
+  var r = canvas.getBoundingClientRect();
+  return { x: (cx - r.left) / viewScale, y: (cy - r.top) / viewScale };
+}
+
+/* ---------------- 工具 ---------------- */
+function clamp(v,a,b){ return v<a?a:(v>b?b:v); }
+function rand(a,b){ return a + Math.random()*(b-a); }
+function dist(ax,ay,bx,by){ var dx=bx-ax, dy=by-ay; return Math.sqrt(dx*dx+dy*dy); }
+function angleNorm(a){
+  while(a > Math.PI) a -= Math.PI*2;
+  while(a < -Math.PI) a += Math.PI*2;
+  return a;
+}
+function angleDiff(a,b){ return angleNorm(a-b); }
+function lerpAngle(from,to,t){ return from + angleDiff(to,from)*clamp(t,0,1); }
+
+/* ---------------- 音效 ---------------- */
+var actx = null;
+function initAudio(){
+  if(actx) return;
+  try{
+    var AC = window.AudioContext || window.webkitAudioContext;
+    if(AC) actx = new AC();
+  }catch(e){ actx = null; }
+}
+function env(node, t0, a, d, peak){
+  var g = actx.createGain();
+  g.gain.setValueAtTime(0.0001, t0);
+  g.gain.exponentialRampToValueAtTime(peak, t0 + a);
+  g.gain.exponentialRampToValueAtTime(0.0001, t0 + a + d);
+  node.connect(g); g.connect(actx.destination);
+  return g;
+}
+function tone(type, f0, f1, dur, peak, delay){
+  if(!actx || G.muted) return;
+  var t0 = actx.currentTime + (delay || 0);
+  var o = actx.createOscillator();
+  o.type = type;
+  o.frequency.setValueAtTime(f0, t0);
+  o.frequency.exponentialRampToValueAtTime(Math.max(20,f1), t0 + dur);
+  env(o, t0, 0.006, dur, peak);
+  o.start(t0); o.stop(t0 + dur + 0.05);
+}
+function noise(dur, peak, filterFreq){
+  if(!actx || G.muted) return;
+  var t0 = actx.currentTime;
+  var len = Math.floor(actx.sampleRate * dur);
+  var buf = actx.createBuffer(1, len, actx.sampleRate);
+  var d = buf.getChannelData(0);
+  for(var i=0;i<len;i++){ d[i] = (Math.random()*2-1) * (1 - i/len); }
+  var src = actx.createBufferSource(); src.buffer = buf;
+  var bp = actx.createBiquadFilter(); bp.type='bandpass';
+  bp.frequency.value = filterFreq || 900; bp.Q.value = 0.8;
+  src.connect(bp);
+  env(bp, t0, 0.004, dur, peak);
+  src.start(t0);
+}
+var SFX = {
+  fire:   function(){ tone('sine', 300, 190, 0.09, 0.035); },
+  hit:    function(){ tone('square', 640, 980, 0.10, 0.09); noise(0.09, 0.10, 2600); },
+  kill:   function(){ noise(0.22, 0.16, 520); tone('sine', 190, 90, 0.22, 0.09); },
+  hurt:   function(){ tone('sawtooth', 130, 52, 0.34, 0.14); noise(0.3, 0.13, 300); },
+  wave:   function(){ tone('sine', 520, 660, 0.14, 0.07); tone('sine', 780, 900, 0.16, 0.06, 0.12); },
+  over:   function(){ tone('sine', 320, 70, 0.9, 0.12); },
+  start:  function(){ tone('sine', 420, 720, 0.18, 0.07); }
+};
+
+/* ---------------- 状态 ---------------- */
+var G = {
+  state: 'menu',        // menu | playing | paused | dead
+  time: 0,
+  timeScale: 0.14,
+  shake: 0,
+  score: 0,
+  best: parseInt(localStorage.getItem('countershot_best') || '0', 10) || 0,
+  combo: 0,
+  comboT: 0,
+  wave: 0,
+  waveDelay: 0,
+  bannerText: '',
+  bannerSub: '',
+  bannerT: 0,
+  muted: false,
+  deadAt: 0,
+  hintT: 0
+};
+
+var player = {
+  x: W/2, y: H/2, vx: 0, vy: 0, mvx: 0, mvy: 0, r: 10,
+  aim: -Math.PI/2, hp: 3, invuln: 0, hitFlash: 0, alive: true
+};
+
+var enemies = [];
+var bullets = [];
+var particles = [];
+var rings = [];
+var popups = [];
+
+/* ---------------- 输入 ---------------- */
+var keys = Object.create(null);
+var mouse = { x: W/2, y: H/2 - 120, has: false };
+var ptr = { active:false, id:null, isTouch:false, x:0, y:0, ox:0, oy:0 };
+var aimMode = 'mouse';   // 'mouse' 鼠标指向 | 'touch' 朝向跟随移动方向
+
+window.addEventListener('keydown', function(e){
+  var code = e.code;
+  if(code === 'ArrowUp'||code === 'ArrowDown'||code === 'ArrowLeft'||code === 'ArrowRight'||code === 'Space'){
+    e.preventDefault();
+  }
+  keys[code] = true;
+  initAudio();
+
+  if(code === 'Space'){
+    if(G.state === 'menu'){ startGame(); }
+    else if(G.state === 'dead' && G.time - G.deadAt > 0.6){ startGame(); }
+    else if(G.state === 'paused'){ G.state = 'playing'; }
+  }
+  if(code === 'KeyR' && (G.state === 'dead' || G.state === 'playing' || G.state === 'paused')){
+    startGame();
+  }
+  if(code === 'KeyP' || code === 'Escape'){
+    if(G.state === 'playing') G.state = 'paused';
+    else if(G.state === 'paused') G.state = 'playing';
+  }
+  if(code === 'KeyM'){ G.muted = !G.muted; }
+}, { passive:false });
+
+window.addEventListener('keyup', function(e){ keys[e.code] = false; });
+
+canvas.addEventListener('pointerdown', function(e){
+  initAudio();
+  var p = toLogical(e.clientX, e.clientY);
+  ptr.active = true; ptr.id = e.pointerId; ptr.isTouch = (e.pointerType !== 'mouse');
+  ptr.x = p.x; ptr.y = p.y; ptr.ox = p.x; ptr.oy = p.y;
+  if(e.pointerType === 'mouse'){ mouse.has = true; mouse.x = p.x; mouse.y = p.y; aimMode = 'mouse'; }
+  else { aimMode = 'touch'; }
+  try{ canvas.setPointerCapture(e.pointerId); }catch(err){}
+  if(G.state === 'menu'){ startGame(); }
+  else if(G.state === 'dead' && G.time - G.deadAt > 0.6){ startGame(); }
+  e.preventDefault();
+}, { passive:false });
+
+canvas.addEventListener('pointermove', function(e){
+  var p = toLogical(e.clientX, e.clientY);
+  if(e.pointerType === 'mouse'){
+    mouse.x = p.x; mouse.y = p.y; mouse.has = true;
+    aimMode = 'mouse';
+  }else{
+    ptr.x = p.x; ptr.y = p.y;
+    aimMode = 'touch';
+  }
+  if(ptr.active && e.pointerId === ptr.id){
+    ptr.x = p.x; ptr.y = p.y;
+  }
+}, { passive:false });
+
+function endPointer(e){
+  if(e.pointerId === ptr.id){ ptr.active = false; ptr.id = null; ptr.ox = 0; ptr.oy = 0; }
+}
+canvas.addEventListener('pointerup', endPointer);
+canvas.addEventListener('pointercancel', endPointer);
+canvas.addEventListener('contextmenu', function(e){ e.preventDefault(); });
+
+/* ---------------- 生成与重置 ---------------- */
+function resetGame(){
+  player.x = W/2; player.y = H/2; player.vx = 0; player.vy = 0;
+  player.aim = -Math.PI/2; player.hp = 3; player.invuln = 0;
+  player.hitFlash = 0; player.alive = true;
+  enemies.length = 0; bullets.length = 0;
+  particles.length = 0; rings.length = 0; popups.length = 0;
+  G.score = 0; G.combo = 0; G.comboT = 0; G.wave = 0;
+  G.waveDelay = 0; G.timeScale = 0.14; G.shake = 0;
+  G.hintT = 11;
+}
+
+function startGame(){
+  resetGame();
+  G.state = 'playing';
+  G.bannerText = ''; G.bannerSub = ''; G.bannerT = 0;
+  startWave(1);
+  SFX.start();
+}
+
+function spawnPos(){
+  for(var i=0;i<60;i++){
+    var a = rand(0, Math.PI*2);
+    var r = rand(215, 335);
+    var x = player.x + Math.cos(a)*r;
+    var y = player.y + Math.sin(a)*r;
+    x = clamp(x, PAD+60, W-PAD-60);
+    y = clamp(y, PAD+60, H-PAD-60);
+    if(dist(x,y,player.x,player.y) > 220) return { x:x, y:y };
+  }
+  return { x: PAD+70, y: PAD+70 };
+}
+
+function startWave(n){
+  G.wave = n;
+  var count = (n === 1) ? 1 : Math.min(n + 1, 11);
+  var rushers = (n >= 3) ? Math.floor(n/3) : 0;
+  var spreads = (n >= 3) ? Math.floor(n/3) : 0;
+  var types = [];
+  for(var i=0;i<count;i++){
+    if(i < rushers) types.push('rush');
+    else if(i < rushers + spreads) types.push('spread');
+    else types.push('gun');
+  }
+  for(var k=0;k<types.length;k++){
+    var t = types[k];
+    var p = spawnPos();
+    var base = {
+      type: t,
+      x: p.x, y: p.y,
+      vx: 0, vy: 0,
+      angle: rand(0, Math.PI*2),
+      spin: rand(-1,1)*0.45,
+      drift: Math.random() < 0.5 ? -1 : 1,
+      dead: false,
+      born: G.time
+    };
+    if(t === 'gun'){
+      base.r = 15;
+      base.fireInterval = Math.max(1.25, 2.45 - n*0.08);
+      base.fireT = rand(0.6, 1.6);
+    }else if(t === 'spread'){
+      base.r = 17;
+      base.fireInterval = Math.max(2.1, 3.4 - n*0.09);
+      base.fireT = rand(1.1, 2.0);
+    }else{
+      base.r = 13;
+      base.fireInterval = 999;
+      base.fireT = 999;
+    }
+    enemies.push(base);
+  }
+  G.bannerText = '第 ' + n + ' 波';
+  G.bannerSub = (n === 1) ? '它们先动手了' : '回礼 ' + count + ' 份';
+  G.bannerT = 2.0;
+  SFX.wave();
+}
+
+/* ---------------- 特效 ---------------- */
+function burst(x, y, n, color, speed, size){
+  for(var i=0;i<n;i++){
+    var a = rand(0, Math.PI*2), s = rand(speed*0.25, speed);
+    particles.push({
+      x:x, y:y,
+      vx:Math.cos(a)*s, vy:Math.sin(a)*s,
+      life: rand(0.25, 0.7), max: 0.7,
+      color: color,
+      size: rand(size*0.5, size)
+    });
+  }
+}
+function ring(x,y,r0,r1,color,life){
+  rings.push({ x:x, y:y, r:r0, r1:r1, color:color, life:life, max:life });
+}
+function popup(x,y,text,color){
+  popups.push({ x:x, y:y, text:text, color:color, life:0.9 });
+}
+
+/* ---------------- 玩家受伤 ---------------- */
+function damagePlayer(fromX, fromY){
+  if(player.invuln > 0) return;
+  player.hp -= 1;
+  player.invuln = 1.15;
+  player.hitFlash = 1;
+  G.shake = Math.max(G.shake, 16);
+  G.combo = 0; G.comboT = 0;
+  SFX.hurt();
+  burst(player.x, player.y, 18, '#ff4d5a', 260, 3.4);
+  ring(player.x, player.y, 10, 70, 'rgba(255,77,90,.8)', 0.5);
+
+  var a = Math.atan2(player.y - fromY, player.x - fromX);
+  if(!isFinite(a)) a = rand(0, Math.PI*2);
+  player.vx += Math.cos(a) * 260;
+  player.vy += Math.sin(a) * 260;
+
+  if(player.hp <= 0){
+    player.hp = 0;
+    die();
+  }
+}
+
+function die(){
+  G.state = 'dead';
+  G.deadAt = G.time;
+  G.shake = 26;
+  SFX.over();
+  burst(player.x, player.y, 46, '#5ee6d8', 340, 4);
+  burst(player.x, player.y, 24, '#ffffff', 200, 3);
+  ring(player.x, player.y, 12, 200, 'rgba(94,230,216,.7)', 0.9);
+  if(G.score > G.best){
+    G.best = G.score;
+    try{ localStorage.setItem('countershot_best', String(G.best)); }catch(e){}
+  }
+}
+
+/* ---------------- 子弹 ---------------- */
+function spawnBullet(x, y, angle, speed, fromEnemy){
+  bullets.push({
+    x:x, y:y,
+    vx:Math.cos(angle)*speed,
+    vy:Math.sin(angle)*speed,
+    r: fromEnemy ? 4.9 : 5.4,
+    reflected: !fromEnemy,
+    life: 9
+  });
+}
+
+function fireAt(e){
+  // 敌人会预判你的移动方向：站着不动反而正中靶心，跑起来才会擦身而过
+  var px = player.x + player.mvx * 0.12;
+  var py = player.y + player.mvy * 0.12;
+  px = clamp(px, PAD + 10, W - PAD - 10);
+  py = clamp(py, PAD + 10, H - PAD - 10);
+  var base = Math.atan2(py - e.y, px - e.x);
+  var speed = Math.min(205, 158 + G.wave * 5);
+  if(e.type === 'spread'){
+    var offs = [-0.24, 0, 0.24];
+    for(var i=0;i<offs.length;i++){
+      spawnBullet(e.x + Math.cos(base+offs[i])*e.r, e.y + Math.sin(base+offs[i])*e.r, base + offs[i], speed*0.92, true);
+    }
+  }else{
+    spawnBullet(e.x + Math.cos(base)*e.r, e.y + Math.sin(base)*e.r, base, speed, true);
+  }
+  ring(e.x, e.y, e.r*0.6, e.r*2.6, 'rgba(255,120,90,.55)', 0.28);
+  SFX.fire();
+}
+
+function reflectBullet(b, normalAngle){
+  var nx = Math.cos(normalAngle), ny = Math.sin(normalAngle);
+  var dot = b.vx*nx + b.vy*ny;
+  var vx = b.vx - 2*dot*nx;
+  var vy = b.vy - 2*dot*ny;
+  var sp = Math.sqrt(vx*vx + vy*vy) || 1;
+  var target = Math.min(620, sp * 1.95);
+  b.vx = vx/sp*target;
+  b.vy = vy/sp*target;
+  b.reflected = true;
+  b.r = 5.4;
+  b.life = 6;
+  b.x = player.x + nx * (SHIELD_R + 9);
+  b.y = player.y + ny * (SHIELD_R + 9);
+  G.shake = Math.max(G.shake, 4.5);
+  SFX.hit();
+  burst(b.x, b.y, 9, '#5ee6d8', 190, 2.6);
+  ring(b.x, b.y, 4, 26, 'rgba(94,230,216,.75)', 0.3);
+}
+
+/* ---------------- 更新 ---------------- */
+function update(dtReal){
+  G.time += dtReal;
+
+  var mx = 0, my = 0;
+  if(keys['KeyA'] || keys['ArrowLeft']) mx -= 1;
+  if(keys['KeyD'] || keys['ArrowRight']) mx += 1;
+  if(keys['KeyW'] || keys['ArrowUp']) my -= 1;
+  if(keys['KeyS'] || keys['ArrowDown']) my += 1;
+
+  if(ptr.active && ptr.isTouch){
+    var jx = ptr.x - ptr.ox, jy = ptr.y - ptr.oy;
+    var jl = Math.sqrt(jx*jx + jy*jy);
+    if(jl > 14){ mx = jx/jl; my = jy/jl; aimMode = 'touch'; }
+  }
+  // 触屏：摇杆原点跟随，避免拖到底
+  if(ptr.active && ptr.isTouch){
+    var dxj = ptr.x - ptr.ox, dyj = ptr.y - ptr.oy;
+    var dlj = Math.sqrt(dxj*dxj + dyj*dyj);
+    if(dlj > 70){ ptr.ox = ptr.x - dxj/dlj*70; ptr.oy = ptr.y - dyj/dlj*70; }
+  }
+
+  var mag = Math.sqrt(mx*mx + my*my);
+  if(mag > 0){ mx /= mag; my /= mag; }
+  var moving = (mag > 0.01);
+
+  // 时间缩放：动则 1，静则近乎冻结
+  var targetScale = moving ? 1 : 0.14;
+  var k = 1 - Math.pow(0.0009, dtReal);
+  G.timeScale += (targetScale - G.timeScale) * k;
+
+  var dt = dtReal * G.timeScale;
+
+  /* --- 玩家 --- */
+  if(G.state === 'playing'){
+    var SPEED = 215;
+    if(moving){
+      player.x += mx * SPEED * dtReal;
+      player.y += my * SPEED * dtReal;
+      player.mvx = mx * SPEED;
+      player.mvy = my * SPEED;
+    }else{
+      player.mvx = 0;
+      player.mvy = 0;
+    }
+    // 受击击退惯性
+    player.x += player.vx * dtReal;
+    player.y += player.vy * dtReal;
+    player.vx *= Math.pow(0.0025, dtReal);
+    player.vy *= Math.pow(0.0025, dtReal);
+
+    player.x = clamp(player.x, PAD + player.r + 6, W - PAD - player.r - 6);
+    player.y = clamp(player.y, PAD + player.r + 6, H - PAD - player.r - 6);
+
+    // 朝向：鼠标或移动方向
+    var aimTarget = null;
+    if(aimMode === 'mouse' && mouse.has){
+      aimTarget = Math.atan2(mouse.y - player.y, mouse.x - player.x);
+    }else if(moving){
+      aimTarget = Math.atan2(my, mx);
+    }
+    if(aimTarget !== null){
+      player.aim = lerpAngle(player.aim, aimTarget, dtReal * 20);
+    }
+
+    if(player.invuln > 0) player.invuln -= dtReal;
+    if(player.hitFlash > 0) player.hitFlash -= dtReal * 2.4;
+
+    if(G.hintT > 0) G.hintT -= dtReal;
+  }
+
+  /* --- 敌人 --- */
+  for(var i = enemies.length - 1; i >= 0; i--){
+    var e = enemies[i];
+    e.angle += e.spin * dt;
+
+    var dx = player.x - e.x, dy = player.y - e.y;
+    var d = Math.sqrt(dx*dx + dy*dy) || 1;
+    var ux = dx/d, uy = dy/d;
+
+    if(e.type === 'rush'){
+      e.vx += ux * 190 * dt;
+      e.vy += uy * 190 * dt;
+      var rsp = Math.sqrt(e.vx*e.vx + e.vy*e.vy);
+      if(rsp > 145){ e.vx = e.vx/rsp*145; e.vy = e.vy/rsp*145; }
+    }else{
+      var want = (e.type === 'spread') ? 300 : 232;
+      var radial = 0;
+      if(d > want + 26) radial = 1;
+      else if(d < want - 26) radial = -1;
+      var tx = ux * radial * 92 + (-uy) * e.drift * 52;
+      var ty = uy * radial * 92 + (ux) * e.drift * 52;
+      var sm = Math.min(1, dt * 2.4);
+      e.vx += (tx - e.vx) * sm;
+      e.vy += (ty - e.vy) * sm;
+    }
+
+    e.x += e.vx * dt;
+    e.y += e.vy * dt;
+
+    if(e.x < PAD + e.r){ e.x = PAD + e.r; e.vx = Math.abs(e.vx); }
+    if(e.x > W - PAD - e.r){ e.x = W - PAD - e.r; e.vx = -Math.abs(e.vx); }
+    if(e.y < PAD + e.r){ e.y = PAD + e.r; e.vy = Math.abs(e.vy); }
+    if(e.y > H - PAD - e.r){ e.y = H - PAD - e.r; e.vy = -Math.abs(e.vy); }
+
+    // 开火
+    if(e.type !== 'rush'){
+      e.fireT -= dt;
+      if(e.fireT <= 0){
+        e.fireT = e.fireInterval * rand(0.78, 1.22);
+        fireAt(e);
+      }
+    }
+
+    // 撞击玩家
+    if(dist(e.x, e.y, player.x, player.y) < e.r + player.r + 2){
+      if(e.type === 'rush'){
+        damagePlayer(e.x, e.y);
+        burst(e.x, e.y, 14, '#ff8a4d', 240, 3);
+        enemies.splice(i, 1);
+        continue;
+      }else{
+        damagePlayer(e.x, e.y);
+        var aa = Math.atan2(e.y - player.y, e.x - player.x);
+        e.vx += Math.cos(aa) * 220;
+        e.vy += Math.sin(aa) * 220;
+      }
+    }
+  }
+
+  /* --- 子弹 --- */
+  for(var bi = bullets.length - 1; bi >= 0; bi--){
+    var b = bullets[bi];
+
+    // 回礼的子弹自己会找上门（轻微追踪，保证"原路送回"）
+    if(b.reflected){
+      var tgt = null, tdist = 1e9;
+      for(var ti = 0; ti < enemies.length; ti++){
+        var te = enemies[ti];
+        var td = (te.x-b.x)*(te.x-b.x) + (te.y-b.y)*(te.y-b.y);
+        if(td < tdist){ tdist = td; tgt = te; }
+      }
+      if(tgt){
+        var wantA = Math.atan2(tgt.y - b.y, tgt.x - b.x);
+        var curA = Math.atan2(b.vy, b.vx);
+        var ssp = Math.sqrt(b.vx*b.vx + b.vy*b.vy) || 1;
+        var na = lerpAngle(curA, wantA, Math.min(1, dt * 3.0));
+        b.vx = Math.cos(na) * ssp;
+        b.vy = Math.sin(na) * ssp;
+      }
+    }
+
+    b.x += b.vx * dt;
+    b.y += b.vy * dt;
+    b.life -= dt;
+
+    if(b.life <= 0 || b.x < -60 || b.x > W+60 || b.y < -60 || b.y > H+60){
+      bullets.splice(bi, 1);
+      continue;
+    }
+
+    if(!b.reflected){
+      // 护盾判定
+      var sdx = b.x - player.x, sdy = b.y - player.y;
+      var sd = Math.sqrt(sdx*sdx + sdy*sdy);
+      var handled = false;
+
+      if(sd < SHIELD_R + b.r + 6){
+        var ang = Math.atan2(sdy, sdx);
+        var diff = Math.abs(angleDiff(ang, player.aim));
+        var incoming = (b.vx * Math.cos(ang) + b.vy * Math.sin(ang)) < 0;
+        if(diff < SHIELD_HALF && incoming){
+          reflectBullet(b, ang);
+          handled = true;
+        }
+      }
+
+      if(!handled && sd < player.r + b.r){
+        damagePlayer(b.x, b.y);
+        bullets.splice(bi, 1);
+        continue;
+      }
+    }else{
+      // 回礼子弹击杀敌人
+      var killed = false;
+      for(var ei = enemies.length - 1; ei >= 0; ei--){
+        var en = enemies[ei];
+        if(dist(b.x, b.y, en.x, en.y) < en.r + b.r + 2){
+          enemies.splice(ei, 1);
+          bullets.splice(bi, 1);
+          onKill(en);
+          killed = true;
+          break;
+        }
+      }
+      if(killed) continue;
+    }
+  }
+
+  /* --- 粒子 / 光环 / 飘字 --- */
+  for(var pi = particles.length - 1; pi >= 0; pi--){
+    var p = particles[pi];
+    p.x += p.vx * dtReal * 0.9;
+    p.y += p.vy * dtReal * 0.9;
+    p.vx *= Math.pow(0.02, dtReal);
+    p.vy *= Math.pow(0.02, dtReal);
+    p.life -= dtReal;
+    if(p.life <= 0) particles.splice(pi, 1);
+  }
+  for(var ri = rings.length - 1; ri >= 0; ri--){
+    var rg = rings[ri];
+    rg.life -= dtReal;
+    rg.r += (rg.r1 - rg.r) * Math.min(1, dtReal * 9);
+    if(rg.life <= 0) rings.splice(ri, 1);
+  }
+  for(var qi = popups.length - 1; qi >= 0; qi--){
+    var pp = popups[qi];
+    pp.y -= dtReal * 26;
+    pp.life -= dtReal;
+    if(pp.life <= 0) popups.splice(qi, 1);
+  }
+
+  /* --- 连击 / 波次 --- */
+  if(G.comboT > 0){
+    G.comboT -= dtReal;
+    if(G.comboT <= 0) G.combo = 0;
+  }
+  if(G.bannerT > 0) G.bannerT -= dtReal;
+  if(G.shake > 0) G.shake = Math.max(0, G.shake - dtReal * 42);
+
+  if(G.state === 'playing' && enemies.length === 0){
+    if(G.waveDelay <= 0){
+      G.waveDelay = 1.15;
+      var bonus = 150 + G.wave * 60;
+      G.score += bonus;
+      popup(W/2, H/2 - 30, '回礼成功  +' + bonus, '#5ee6d8');
+      G.bannerText = '清场';
+      G.bannerSub = '+' + bonus;
+      G.bannerT = 1.6;
+      ring(player.x, player.y, 20, 260, 'rgba(94,230,216,.45)', 0.9);
+    }else{
+      G.waveDelay -= dtReal;
+      if(G.waveDelay <= 0){
+        startWave(G.wave + 1);
+        G.waveDelay = 0;
+      }
+    }
+  }
+}
+
+function onKill(e){
+  G.combo += 1;
+  G.comboT = 3.6;
+  var mult = Math.min(5, Math.max(1, G.combo));
+  var gain = 100 * mult;
+  G.score += gain;
+  G.shake = Math.max(G.shake, 8);
+  SFX.kill();
+  burst(e.x, e.y, 18, '#ff4d5a', 260, 3.2);
+  burst(e.x, e.y, 8, '#ffe9c9', 150, 2.2);
+  ring(e.x, e.y, e.r, e.r * 4, 'rgba(255,77,90,.6)', 0.42);
+  popup(e.x, e.y - e.r - 6, '+' + gain + (mult > 1 ? ' ×' + mult : ''), '#ffffff');
+}
+
+/* ---------------- 绘制 ---------------- */
+function drawBackground(){
+  ctx.fillStyle = '#080a0e';
+  ctx.fillRect(0, 0, W, H);
+
+  // 网格
+  var step = 48;
+  ctx.lineWidth = 1;
+  ctx.strokeStyle = 'rgba(255,255,255,0.022)';
+  ctx.beginPath();
+  for(var x = PAD; x <= W - PAD + 1; x += step){
+    ctx.moveTo(x + 0.5, PAD); ctx.lineTo(x + 0.5, H - PAD);
+  }
+  for(var y = PAD; y <= H - PAD + 1; y += step){
+    ctx.moveTo(PAD, y + 0.5); ctx.lineTo(W - PAD, y + 0.5);
+  }
+  ctx.stroke();
+
+  // 时间状态着色
+  var still = 1 - clamp((G.timeScale - 0.14) / 0.86, 0, 1);
+  if(still > 0.02){
+    ctx.fillStyle = 'rgba(94,230,216,' + (0.028 * still) + ')';
+    ctx.fillRect(0, 0, W, H);
+  }
+
+  // 边框
+  ctx.strokeStyle = 'rgba(255,255,255,0.075)';
+  ctx.lineWidth = 1.5;
+  ctx.strokeRect(PAD + 0.5, PAD + 0.5, W - PAD*2 - 1, H - PAD*2 - 1);
+
+  // 角落装饰
+  ctx.strokeStyle = 'rgba(94,230,216,0.35)';
+  ctx.lineWidth = 2;
+  var c = 22;
+  var corners = [[PAD,PAD,1,1],[W-PAD,PAD,-1,1],[PAD,H-PAD,1,-1],[W-PAD,H-PAD,-1,-1]];
+  for(var i=0;i<4;i++){
+    var cc = corners[i];
+    ctx.beginPath();
+    ctx.moveTo(cc[0] + cc[2]*c, cc[1]);
+    ctx.lineTo(cc[0], cc[1]);
+    ctx.lineTo(cc[0], cc[1] + cc[3]*c);
+    ctx.stroke();
+  }
+}
+
+function drawShield(){
+  var a0 = player.aim - SHIELD_HALF;
+  var a1 = player.aim + SHIELD_HALF;
+  var pulse = 0.55 + 0.45 * Math.sin(G.time * 6);
+
+  // 扇形填充
+  var grad = ctx.createRadialGradient(player.x, player.y, SHIELD_R*0.5, player.x, player.y, SHIELD_R+10);
+  grad.addColorStop(0, 'rgba(94,230,216,0.02)');
+  grad.addColorStop(1, 'rgba(94,230,216,0.12)');
+  ctx.beginPath();
+  ctx.moveTo(player.x, player.y);
+  ctx.arc(player.x, player.y, SHIELD_R + 8, a0, a1);
+  ctx.closePath();
+  ctx.fillStyle = grad;
+  ctx.fill();
+
+  // 弧线
+  ctx.beginPath();
+  ctx.arc(player.x, player.y, SHIELD_R, a0, a1);
+  ctx.lineWidth = 5;
+  ctx.strokeStyle = 'rgba(94,230,216,0.85)';
+  ctx.shadowColor = 'rgba(94,230,216,0.9)';
+  ctx.shadowBlur = 18;
+  ctx.stroke();
+  ctx.shadowBlur = 0;
+
+  // 端点亮点
+  ctx.fillStyle = 'rgba(200,255,250,' + (0.6 + 0.4*pulse) + ')';
+  ctx.beginPath();
+  ctx.arc(player.x + Math.cos(a0)*SHIELD_R, player.y + Math.sin(a0)*SHIELD_R, 2.4, 0, Math.PI*2);
+  ctx.arc(player.x + Math.cos(a1)*SHIELD_R, player.y + Math.sin(a1)*SHIELD_R, 2.4, 0, Math.PI*2);
+  ctx.fill();
+}
+
+function drawPlayer(){
+  // 光晕
+  var g = ctx.createRadialGradient(player.x, player.y, 0, player.x, player.y, 34);
+  g.addColorStop(0, 'rgba(255,255,255,0.22)');
+  g.addColorStop(1, 'rgba(255,255,255,0)');
+  ctx.fillStyle = g;
+  ctx.beginPath();
+  ctx.arc(player.x, player.y, 34, 0, Math.PI*2);
+  ctx.fill();
+
+  var blinky = player.invuln > 0 && (Math.floor(G.time * 14) % 2 === 0);
+  ctx.beginPath();
+  ctx.arc(player.x, player.y, player.r, 0, Math.PI*2);
+  ctx.fillStyle = blinky ? 'rgba(255,120,130,0.85)' : '#f3fbff';
+  ctx.fill();
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = 'rgba(94,230,216,0.9)';
+  ctx.stroke();
+
+  // 核心
+  ctx.beginPath();
+  ctx.arc(player.x, player.y, 3.2, 0, Math.PI*2);
+  ctx.fillStyle = '#5ee6d8';
+  ctx.fill();
+}
+
+function drawEnemies(){
+  for(var i=0;i<enemies.length;i++){
+    var e = enemies[i];
+    var age = G.time - e.born;
+    var scaleIn = clamp(age * 4, 0, 1);
+    ctx.save();
+    ctx.translate(e.x, e.y);
+    ctx.rotate(e.angle);
+    ctx.scale(scaleIn, scaleIn);
+
+    var glow = ctx.createRadialGradient(0,0,0,0,0,e.r*2.6);
+    glow.addColorStop(0, 'rgba(255,77,90,0.28)');
+    glow.addColorStop(1, 'rgba(255,77,90,0)');
+    ctx.fillStyle = glow;
+    ctx.beginPath(); ctx.arc(0,0,e.r*2.6,0,Math.PI*2); ctx.fill();
+
+    ctx.beginPath();
+    if(e.type === 'gun'){
+      for(var k=0;k<6;k++){
+        var ang = k * Math.PI/3;
+        var px = Math.cos(ang)*e.r, py = Math.sin(ang)*e.r;
+        if(k===0) ctx.moveTo(px,py); else ctx.lineTo(px,py);
+      }
+      ctx.closePath();
+    }else if(e.type === 'spread'){
+      for(var k2=0;k2<3;k2++){
+        var ang2 = k2 * Math.PI*2/3;
+        var px2 = Math.cos(ang2)*e.r*1.15, py2 = Math.sin(ang2)*e.r*1.15;
+        if(k2===0) ctx.moveTo(px2,py2); else ctx.lineTo(px2,py2);
+      }
+      ctx.closePath();
+    }else{
+      ctx.rect(-e.r*0.82, -e.r*0.82, e.r*1.64, e.r*1.64);
+    }
+    ctx.fillStyle = 'rgba(255,77,90,0.16)';
+    ctx.fill();
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = '#ff5563';
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.arc(0, 0, 2.4, 0, Math.PI*2);
+    ctx.fillStyle = '#ff8a92';
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
+function drawBullets(){
+  for(var i=0;i<bullets.length;i++){
+    var b = bullets[i];
+    var col = b.reflected ? '94,230,216' : '255,140,90';
+    var tailLen = b.reflected ? 26 : 14;
+    var sp = Math.sqrt(b.vx*b.vx + b.vy*b.vy) || 1;
+    var tx = b.x - b.vx/sp*tailLen;
+    var ty = b.y - b.vy/sp*tailLen;
+
+    var lg = ctx.createLinearGradient(tx, ty, b.x, b.y);
+    lg.addColorStop(0, 'rgba(' + col + ',0)');
+    lg.addColorStop(1, 'rgba(' + col + ',0.85)');
+    ctx.strokeStyle = lg;
+    ctx.lineWidth = b.reflected ? 3.4 : 2.4;
+    ctx.beginPath();
+    ctx.moveTo(tx, ty);
+    ctx.lineTo(b.x, b.y);
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.arc(b.x, b.y, b.r, 0, Math.PI*2);
+    ctx.fillStyle = b.reflected ? '#d8fffb' : '#ffd0b8';
+    ctx.shadowColor = 'rgba(' + col + ',1)';
+    ctx.shadowBlur = 14;
+    ctx.fill();
+    ctx.shadowBlur = 0;
+  }
+}
+
+function drawParticles(){
+  for(var i=0;i<particles.length;i++){
+    var p = particles[i];
+    var al = clamp(p.life / p.max, 0, 1);
+    ctx.globalAlpha = al * 0.9;
+    ctx.fillStyle = p.color;
+    ctx.fillRect(p.x - p.size/2, p.y - p.size/2, p.size, p.size);
+  }
+  ctx.globalAlpha = 1;
+
+  for(var ri=0;ri<rings.length;ri++){
+    var r = rings[ri];
+    var a2 = clamp(r.life / r.max, 0, 1);
+    ctx.globalAlpha = a2;
+    ctx.beginPath();
+    ctx.arc(r.x, r.y, r.r, 0, Math.PI*2);
+    ctx.strokeStyle = r.color;
+    ctx.lineWidth = 2 * a2 + 0.5;
+    ctx.stroke();
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawPopups(){
+  ctx.textAlign = 'center';
+  for(var i=0;i<popups.length;i++){
+    var p = popups[i];
+    var al = clamp(p.life / 0.9, 0, 1);
+    ctx.globalAlpha = al;
+    ctx.font = '600 15px "PingFang SC","Microsoft YaHei",sans-serif';
+    ctx.fillStyle = p.color;
+    ctx.fillText(p.text, p.x, p.y);
+  }
+  ctx.globalAlpha = 1;
+  ctx.textAlign = 'left';
+}
+
+function drawHUD(){
+  // 生命
+  for(var i=0;i<3;i++){
+    var x = PAD + 18 + i*20, y = PAD + 20;
+    if(i < player.hp){
+      ctx.fillStyle = '#5ee6d8';
+      ctx.shadowColor = 'rgba(94,230,216,.9)';
+      ctx.shadowBlur = 12;
+      ctx.beginPath();
+      ctx.moveTo(x, y - 6);
+      ctx.lineTo(x + 6, y);
+      ctx.lineTo(x, y + 6);
+      ctx.lineTo(x - 6, y);
+      ctx.closePath();
+      ctx.fill();
+      ctx.shadowBlur = 0;
+    }else{
+      ctx.strokeStyle = 'rgba(255,255,255,0.18)';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(x, y - 6);
+      ctx.lineTo(x + 6, y);
+      ctx.lineTo(x, y + 6);
+      ctx.lineTo(x - 6, y);
+      ctx.closePath();
+      ctx.stroke();
+    }
+  }
+
+  // 分数
+  ctx.textAlign = 'center';
+  ctx.font = '300 11px "PingFang SC",sans-serif';
+  ctx.fillStyle = 'rgba(233,242,247,0.4)';
+  ctx.fillText('SCORE', W/2, PAD + 16);
+  ctx.font = '600 26px "PingFang SC",sans-serif';
+  ctx.fillStyle = '#e9f2f7';
+  ctx.fillText(String(G.score), W/2, PAD + 42);
+
+  if(G.combo > 1){
+    var ratio = clamp(G.comboT / 3.6, 0, 1);
+    ctx.font = '700 15px "PingFang SC",sans-serif';
+    ctx.fillStyle = '#5ee6d8';
+    ctx.fillText('×' + Math.min(5, G.combo) + '  连击', W/2, PAD + 66);
+    ctx.fillStyle = 'rgba(94,230,216,0.28)';
+    ctx.fillRect(W/2 - 30, PAD + 72, 60, 2);
+    ctx.fillStyle = '#5ee6d8';
+    ctx.fillRect(W/2 - 30, PAD + 72, 60 * ratio, 2);
+  }
+
+  // 波次
+  ctx.textAlign = 'right';
+  ctx.font = '300 11px "PingFang SC",sans-serif';
+  ctx.fillStyle = 'rgba(233,242,247,0.4)';
+  ctx.fillText('WAVE', W - PAD - 18, PAD + 16);
+  ctx.font = '600 26px "PingFang SC",sans-serif';
+  ctx.fillStyle = '#e9f2f7';
+  ctx.fillText(String(G.wave), W - PAD - 18, PAD + 42);
+  ctx.textAlign = 'left';
+
+  // 剩余敌人
+  ctx.font = '300 12px "PingFang SC",sans-serif';
+  ctx.fillStyle = 'rgba(233,242,247,0.32)';
+  ctx.textAlign = 'left';
+  ctx.fillText('剩余 ' + enemies.length, PAD + 18, H - PAD - 16);
+
+  // 时间流速条
+  var tsRatio = clamp((G.timeScale - 0.14) / 0.86, 0, 1);
+  var barW = 180, barX = W/2 - barW/2, barY = H - PAD - 20;
+  ctx.fillStyle = 'rgba(255,255,255,0.07)';
+  ctx.fillRect(barX, barY, barW, 3);
+  ctx.fillStyle = tsRatio > 0.5 ? 'rgba(255,255,255,0.75)' : 'rgba(94,230,216,0.9)';
+  ctx.fillRect(barX, barY, barW * tsRatio, 3);
+  ctx.font = '300 10px "PingFang SC",sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillStyle = 'rgba(233,242,247,' + (tsRatio > 0.5 ? 0.5 : 0.85) + ')';
+  ctx.fillText(tsRatio > 0.5 ? '时间流动' : '几近静止', W/2, barY + 18);
+  ctx.textAlign = 'left';
+
+  // 静音
+  if(G.muted){
+    ctx.font = '300 11px "PingFang SC",sans-serif';
+    ctx.fillStyle = 'rgba(233,242,247,0.3)';
+    ctx.textAlign = 'right';
+    ctx.fillText('静音 M', W - PAD - 18, H - PAD - 16);
+    ctx.textAlign = 'left';
+  }
+
+  // 教学提示
+  if(G.hintT > 0 && G.state === 'playing'){
+    var a3 = clamp(G.hintT / 2.2, 0, 1);
+    ctx.globalAlpha = a3;
+    ctx.textAlign = 'center';
+    ctx.font = '300 14px "PingFang SC",sans-serif';
+    ctx.fillStyle = 'rgba(233,242,247,0.72)';
+    ctx.fillText('移动让时间流动，停下让世界冻结 —— 用护盾对准子弹，它会被原路送回', W/2, H - PAD - 84);
+    ctx.font = '300 12px "PingFang SC",sans-serif';
+    ctx.fillStyle = 'rgba(94,230,216,0.65)';
+    ctx.fillText('回礼的子弹也要时间飞 —— 想看到它送到，你得继续动', W/2, H - PAD - 64);
+    ctx.globalAlpha = 1;
+    ctx.textAlign = 'left';
+  }
+}
+
+function drawBanner(){
+  if(G.bannerT <= 0 || !G.bannerText) return;
+  var t = G.bannerT;
+  var al = clamp(t > 1.4 ? (2.0 - t) / 0.6 : t / 1.0, 0, 1);
+  ctx.globalAlpha = al;
+  ctx.textAlign = 'center';
+  ctx.font = '700 42px "PingFang SC",sans-serif';
+  ctx.fillStyle = '#e9f2f7';
+  ctx.fillText(G.bannerText, W/2, H * 0.24);
+  if(G.bannerSub){
+    ctx.font = '300 14px "PingFang SC",sans-serif';
+    ctx.fillStyle = 'rgba(94,230,216,0.9)';
+    ctx.fillText(G.bannerSub, W/2, H * 0.24 + 28);
+  }
+  ctx.globalAlpha = 1;
+  ctx.textAlign = 'left';
+}
+
+function drawMenu(){
+  ctx.fillStyle = 'rgba(6,8,11,0.82)';
+  ctx.fillRect(0,0,W,H);
+
+  ctx.textAlign = 'center';
+
+  // 标题
+  ctx.save();
+  ctx.shadowColor = 'rgba(94,230,216,0.5)';
+  ctx.shadowBlur = 40;
+  ctx.font = '700 84px "PingFang SC",sans-serif';
+  ctx.fillStyle = '#f3fbff';
+  ctx.fillText('回礼', W/2, 196);
+  ctx.restore();
+
+  ctx.font = '300 12px "PingFang SC",sans-serif';
+  ctx.fillStyle = 'rgba(94,230,216,0.85)';
+  ctx.fillText('C O U N T E R S H O T', W/2, 226);
+
+  // 分隔
+  ctx.strokeStyle = 'rgba(255,255,255,0.1)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(W/2 - 190, 254);
+  ctx.lineTo(W/2 + 190, 254);
+  ctx.stroke();
+
+  var lines = [
+    ['移动，时间才会流动', '停下，世界几近凝固'],
+    ['把护盾对准飞来的子弹', '它会沿原路回到主人身上'],
+    ['你自己没有子弹', '所以每一次伤害都必须借来']
+  ];
+  var ly = 300;
+  for(var i=0;i<lines.length;i++){
+    ctx.font = '400 17px "PingFang SC",sans-serif';
+    ctx.fillStyle = 'rgba(233,242,247,0.92)';
+    ctx.fillText(lines[i][0], W/2, ly);
+    ctx.font = '300 14px "PingFang SC",sans-serif';
+    ctx.fillStyle = 'rgba(233,242,247,0.42)';
+    ctx.fillText(lines[i][1], W/2, ly + 22);
+    ly += 62;
+  }
+
+  // 操作
+  ctx.font = '300 13px "PingFang SC",sans-serif';
+  ctx.fillStyle = 'rgba(233,242,247,0.5)';
+  ctx.fillText('WASD / 方向键  移动      鼠标  转向      P  暂停      M  静音', W/2, 508);
+
+  var pulse = 0.5 + 0.5*Math.sin(G.time * 3.4);
+  ctx.globalAlpha = 0.45 + 0.55*pulse;
+  ctx.font = '600 18px "PingFang SC",sans-serif';
+  ctx.fillStyle = '#5ee6d8';
+  ctx.fillText('点击 或 按空格  开始', W/2, 556);
+  ctx.globalAlpha = 1;
+
+  if(G.best > 0){
+    ctx.font = '300 12px "PingFang SC",sans-serif';
+    ctx.fillStyle = 'rgba(233,242,247,0.32)';
+    ctx.fillText('最佳 ' + G.best, W/2, 584);
+  }
+
+  ctx.textAlign = 'left';
+}
+
+function drawDead(){
+  ctx.fillStyle = 'rgba(6,8,11,0.78)';
+  ctx.fillRect(0,0,W,H);
+
+  ctx.textAlign = 'center';
+  ctx.font = '700 44px "PingFang SC",sans-serif';
+  ctx.fillStyle = '#ff5563';
+  ctx.save();
+  ctx.shadowColor = 'rgba(255,77,90,0.5)';
+  ctx.shadowBlur = 32;
+  ctx.fillText('回礼未达', W/2, H/2 - 78);
+  ctx.restore();
+
+  ctx.font = '300 12px "PingFang SC",sans-serif';
+  ctx.fillStyle = 'rgba(233,242,247,0.45)';
+  ctx.fillText('GAME OVER', W/2, H/2 - 50);
+
+  ctx.font = '600 62px "PingFang SC",sans-serif';
+  ctx.fillStyle = '#f3fbff';
+  ctx.fillText(String(G.score), W/2, H/2 + 26);
+
+  ctx.font = '300 13px "PingFang SC",sans-serif';
+  ctx.fillStyle = 'rgba(233,242,247,0.5)';
+  ctx.fillText('坚持到第 ' + G.wave + ' 波     最佳 ' + G.best, W/2, H/2 + 58);
+
+  var pulse = 0.5 + 0.5*Math.sin(G.time * 3.4);
+  ctx.globalAlpha = 0.4 + 0.6*pulse;
+  ctx.font = '600 16px "PingFang SC",sans-serif';
+  ctx.fillStyle = '#5ee6d8';
+  ctx.fillText('点击 或 按 R 再来一次', W/2, H/2 + 106);
+  ctx.globalAlpha = 1;
+  ctx.textAlign = 'left';
+}
+
+function drawPaused(){
+  ctx.fillStyle = 'rgba(6,8,11,0.72)';
+  ctx.fillRect(0,0,W,H);
+  ctx.textAlign = 'center';
+  ctx.font = '700 38px "PingFang SC",sans-serif';
+  ctx.fillStyle = '#e9f2f7';
+  ctx.fillText('暂停', W/2, H/2 - 6);
+  ctx.font = '300 14px "PingFang SC",sans-serif';
+  ctx.fillStyle = 'rgba(233,242,247,0.5)';
+  ctx.fillText('按 P 继续', W/2, H/2 + 30);
+  ctx.textAlign = 'left';
+}
+
+function draw(){
+  ctx.clearRect(0, 0, W, H);
+  ctx.save();
+
+  if(G.shake > 0.1){
+    var sx = rand(-G.shake, G.shake);
+    var sy = rand(-G.shake, G.shake);
+    ctx.translate(sx, sy);
+  }
+
+  drawBackground();
+  drawParticles();
+  drawEnemies();
+  if(G.state !== 'dead'){
+    drawShield();
+    drawPlayer();
+  }
+  drawBullets();
+  drawPopups();
+
+  if(G.state === 'playing' || G.state === 'paused'){
+    drawHUD();
+    drawBanner();
+  }
+
+  ctx.restore();
+
+  // 受击红闪（不抖动）
+  if(player.hitFlash > 0){
+    var a = clamp(player.hitFlash, 0, 1);
+    var vg = ctx.createRadialGradient(W/2, H/2, H*0.25, W/2, H/2, H*0.78);
+    vg.addColorStop(0, 'rgba(255,40,60,0)');
+    vg.addColorStop(1, 'rgba(255,40,60,' + (0.42*a) + ')');
+    ctx.fillStyle = vg;
+    ctx.fillRect(0,0,W,H);
+  }
+
+  // 常驻暗角
+  var vig = ctx.createRadialGradient(W/2, H/2, H*0.4, W/2, H/2, H*0.95);
+  vig.addColorStop(0, 'rgba(0,0,0,0)');
+  vig.addColorStop(1, 'rgba(0,0,0,0.55)');
+  ctx.fillStyle = vig;
+  ctx.fillRect(0,0,W,H);
+
+  if(G.state === 'menu') drawMenu();
+  if(G.state === 'dead') drawDead();
+  if(G.state === 'paused') drawPaused();
+}
+
+/* ---------------- 主循环 ---------------- */
+var lastT = 0;
+function frame(ts){
+  if(!lastT) lastT = ts;
+  var dtReal = (ts - lastT) / 1000;
+  lastT = ts;
+  if(dtReal > 0.05) dtReal = 0.05;
+
+  if(G.state === 'playing'){
+    update(dtReal);
+  }else{
+    G.time += dtReal;
+    // 暂停/死亡/菜单时仍让粒子和光环消散
+    for(var pi = particles.length - 1; pi >= 0; pi--){
+      var p = particles[pi];
+      p.x += p.vx * dtReal * 0.35;
+      p.y += p.vy * dtReal * 0.35;
+      p.vx *= Math.pow(0.05, dtReal);
+      p.vy *= Math.pow(0.05, dtReal);
+      p.life -= dtReal;
+      if(p.life <= 0) particles.splice(pi, 1);
+    }
+    for(var ri = rings.length - 1; ri >= 0; ri--){
+      rings[ri].life -= dtReal;
+      rings[ri].r += (rings[ri].r1 - rings[ri].r) * Math.min(1, dtReal * 7);
+      if(rings[ri].life <= 0) rings.splice(ri, 1);
+    }
+    for(var qi = popups.length - 1; qi >= 0; qi--){
+      popups[qi].life -= dtReal;
+      if(popups[qi].life <= 0) popups.splice(qi, 1);
+    }
+    if(player.hitFlash > 0) player.hitFlash -= dtReal * 1.6;
+    if(G.shake > 0) G.shake = Math.max(0, G.shake - dtReal * 30);
+  }
+
+  draw();
+  requestAnimationFrame(frame);
+}
+
+resize();
+requestAnimationFrame(frame);
+
+})();
+</script>
+</body>
+</html>

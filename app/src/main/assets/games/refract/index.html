@@ -1,0 +1,813 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>折光 · REFRACT</title>
+<style>
+  html,body{margin:0;height:100%;background:#04060b;overflow:hidden;
+    font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+    -webkit-tap-highlight-color:transparent;}
+  #wrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;
+    background:radial-gradient(120% 90% at 50% 40%,#0a1322 0%,#04060b 72%);}
+  canvas{display:block;touch-action:none;cursor:grab;}
+  #rot{display:none;position:fixed;inset:0;z-index:9;background:#04060b;color:#9fd4ff;
+    align-items:center;justify-content:center;flex-direction:column;gap:14px;font-size:15px;letter-spacing:1px;}
+  #rot b{font-size:26px;font-weight:700;color:#e8f6ff;}
+  @media (orientation:portrait) and (max-width:900px){ #rot{display:flex;} }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="c"></canvas></div>
+<div id="rot"><b>横过来玩</b>光路是横着走的</div>
+<script>
+(() => {
+'use strict';
+
+const VW = 960, VH = 640;
+const TAU = Math.PI * 2;
+const clamp = (v,a,b) => v < a ? a : v > b ? b : v;
+const angNorm = a => { while(a > Math.PI) a -= TAU; while(a < -Math.PI) a += TAU; return a; };
+const MIRROR_LEN = 62;
+const ROOM = [14, 14, VW - 28, VH - 28];   // 光撞到这里就停，视觉上是一圈可见的房间墙
+
+/* ---------------- 关卡 ----------------
+   emitter: 光源头 {x,y,a}   a 为出射方向（弧度，0 向右，屏幕 y 向下）
+   mirrors: 可转动的镜子，a 为镜面方向角
+   splitters: 分光镜，直行 + 右转各一束
+   targets: 需要点亮的接收器
+   solution: 一组保证可解的镜子角度（自检用）
+------------------------------------------ */
+const LEVELS = [
+  { name:'01 · 一次反射', hint:'拖动镜子，让光拐个弯',
+    emitter:{ x:140, y:150, a:0 },
+    walls:[[620,80,36,520]],
+    mirrors:[{ x:470, y:150, a:105*Math.PI/180 }],
+    splitters:[],
+    targets:[{ x:470, y:520 }],
+    solution:[Math.PI/4] },
+
+  { name:'02 · 折返', hint:'两次反射，别让光撞墙',
+    emitter:{ x:120, y:540, a:0 },
+    walls:[[600,260,36,340]],
+    mirrors:[{ x:400, y:540, a:15*Math.PI/180 }, { x:400, y:170, a:15*Math.PI/180 }],
+    splitters:[],
+    targets:[{ x:840, y:170 }],
+    solution:[-Math.PI/4, -Math.PI/4] },
+
+  { name:'03 · 分光', hint:'分光镜会把一束光劈成两束，两条都得点亮',
+    emitter:{ x:100, y:120, a:0 },
+    walls:[[600,370,36,220]],
+    mirrors:[{ x:400, y:310, a:105*Math.PI/180 }],
+    splitters:[{ x:400, y:120 }],
+    targets:[{ x:860, y:120 }, { x:700, y:310 }],
+    solution:[Math.PI/4] },
+
+  { name:'04 · 绕柱', hint:'三面镜子，绕过去',
+    emitter:{ x:120, y:120, a:0 },
+    walls:[[520,60,36,420]],
+    mirrors:[{ x:330, y:120, a:105*Math.PI/180 }, { x:330, y:500, a:105*Math.PI/180 }, { x:720, y:500, a:15*Math.PI/180 }],
+    splitters:[],
+    targets:[{ x:720, y:170 }],
+    solution:[Math.PI/4, Math.PI/4, -Math.PI/4] },
+
+  { name:'05 · 上下两路', hint:'分光之后，两路各走各的',
+    emitter:{ x:120, y:320, a:0 },
+    walls:[[700,200,36,240]],
+    mirrors:[{ x:300, y:520, a:105*Math.PI/180 }, { x:560, y:320, a:15*Math.PI/180 }, { x:560, y:120, a:15*Math.PI/180 }],
+    splitters:[{ x:300, y:320 }],
+    targets:[{ x:860, y:520 }, { x:860, y:120 }],
+    solution:[Math.PI/4, -Math.PI/4, -Math.PI/4] },
+
+  { name:'06 · 长路', hint:'一面镜子是钉死的，剩下一路自己找',
+    emitter:{ x:110, y:560, a:0 },
+    walls:[[430,380,36,220], [720,60,36,300]],
+    mirrors:[
+      { x:300, y:560, a:105*Math.PI/180 },
+      { x:300, y:180, a:-Math.PI/4, fixed:true },
+      { x:600, y:180, a:105*Math.PI/180 },
+      { x:600, y:520, a:105*Math.PI/180 }
+    ],
+    splitters:[],
+    targets:[{ x:880, y:520 }],
+    solution:[-Math.PI/4, -Math.PI/4, Math.PI/4, Math.PI/4] }
+];
+
+/* ---------------- 画布 ---------------- */
+const cvs = document.getElementById('c');
+const ctx = cvs.getContext('2d');
+function fit(){
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  cvs.width = Math.round(VW * dpr);
+  cvs.height = Math.round(VH * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const s = Math.min(innerWidth / VW, innerHeight / VH);
+  cvs.style.width = Math.round(VW * s) + 'px';
+  cvs.style.height = Math.round(VH * s) + 'px';
+}
+fit();
+addEventListener('resize', fit);
+addEventListener('orientationchange', fit);
+
+/* ---------------- 状态 ---------------- */
+const S = { mode:'menu', level:0, t:0, win:0, moves:0, solved:0 };
+let mirrors = [], walls = [], splitters = [], targets = [], emitter = null, L = null;
+let beams = [], litCount = 0;
+let drag = -1, hover = -1, sel = -1;   // sel = 点中过的那面镜子，箭头键一直作用在它身上
+
+/* ---------------- 音频 ---------------- */
+let AC = null;
+function audio(){
+  if(AC) return AC;
+  try { AC = new (window.AudioContext || window.webkitAudioContext)(); } catch(e){ AC = null; }
+  return AC;
+}
+function tone(f0, f1, dur, type, vol){
+  const ac = audio(); if(!ac) return;
+  const o = ac.createOscillator(), g = ac.createGain();
+  o.type = type || 'sine';
+  o.frequency.setValueAtTime(f0, ac.currentTime);
+  o.frequency.exponentialRampToValueAtTime(Math.max(30, f1), ac.currentTime + dur);
+  g.gain.setValueAtTime(0.0001, ac.currentTime);
+  g.gain.exponentialRampToValueAtTime(vol || 0.12, ac.currentTime + 0.01);
+  g.gain.exponentialRampToValueAtTime(0.0001, ac.currentTime + dur);
+  o.connect(g); g.connect(ac.destination);
+  o.start(); o.stop(ac.currentTime + dur + 0.02);
+}
+
+/* ---------------- 几何 ---------------- */
+function raySeg(ox, oy, dx, dy, x1, y1, x2, y2){
+  const ex = x2 - x1, ey = y2 - y1;
+  const den = dx * ey - dy * ex;
+  if(Math.abs(den) < 1e-9) return null;
+  const t = ((x1 - ox) * ey - (y1 - oy) * ex) / den;
+  const u = ((x1 - ox) * dy - (y1 - oy) * dx) / den;
+  if(t <= 0.0001 || u < 0 || u > 1) return null;
+  return t;
+}
+function rayRect(ox, oy, dx, dy, r){
+  let tmin = 0, tmax = Infinity;
+  const axes = [[ox, dx, r[0], r[0] + r[2]], [oy, dy, r[1], r[1] + r[3]]];
+  for(const [o, d, mn, mx] of axes){
+    if(Math.abs(d) < 1e-9){ if(o < mn || o > mx) return null; }
+    else {
+      let t1 = (mn - o) / d, t2 = (mx - o) / d;
+      if(t1 > t2){ const tmp = t1; t1 = t2; t2 = tmp; }
+      if(t1 > tmin) tmin = t1;
+      if(t2 < tmax) tmax = t2;
+      if(tmin > tmax) return null;
+    }
+  }
+  return tmin > 0.0001 ? tmin : null;
+}
+// 从矩形内部射出时，要的是"出射点"而不是入射点
+function rayRectExit(ox, oy, dx, dy, r){
+  let tmax = Infinity;
+  const axes = [[ox, dx, r[0], r[0] + r[2]], [oy, dy, r[1], r[1] + r[3]]];
+  for(const [o, d, mn, mx] of axes){
+    if(Math.abs(d) < 1e-9){ if(o < mn || o > mx) return null; continue; }
+    let t1 = (mn - o) / d, t2 = (mx - o) / d;
+    if(t1 > t2){ const tmp = t1; t1 = t2; t2 = tmp; }
+    if(t2 < tmax) tmax = t2;
+  }
+  return tmax > 0.0001 && isFinite(tmax) ? tmax : null;
+}
+function rayCircle(ox, oy, dx, dy, cx, cy, rad){
+  const mx = ox - cx, my = oy - cy;
+  const b = mx * dx + my * dy;
+  const c = mx * mx + my * my - rad * rad;
+  const disc = b * b - c;
+  if(disc < 0) return null;
+  const sq = Math.sqrt(disc);
+  let t = -b - sq;
+  if(t <= 0.0001) t = -b + sq;
+  return t > 0.0001 ? t : null;
+}
+
+/* ---------------- 光路 ---------------- */
+function trace(){
+  beams = [];
+  for(const t of targets) t.lit = false;
+  const out = [];
+  cast(emitter.x, emitter.y, Math.cos(emitter.a), Math.sin(emitter.a), out, 0);
+  beams = out;
+  litCount = targets.filter(t => t.lit).length;
+  return out;
+}
+
+function cast(x, y, dx, dy, out, depth){
+  if(depth > 26 || out.length > 60) return;
+  let bestT = Infinity, kind = null, obj = null;
+
+  for(const w of walls){
+    const t = rayRect(x, y, dx, dy, w);
+    if(t !== null && t < bestT){ bestT = t; kind = 'wall'; obj = w; }
+  }
+  for(const m of mirrors){
+    const hx = Math.cos(m.a) * MIRROR_LEN / 2, hy = Math.sin(m.a) * MIRROR_LEN / 2;
+    const t = raySeg(x, y, dx, dy, m.x - hx, m.y - hy, m.x + hx, m.y + hy);
+    if(t !== null && t < bestT){ bestT = t; kind = 'mirror'; obj = m; }
+  }
+  for(const s of splitters){
+    const t = rayCircle(x, y, dx, dy, s.x, s.y, 13);
+    if(t !== null && t < bestT){ bestT = t; kind = 'splitter'; obj = s; }
+  }
+  for(const g of targets){
+    const t = rayCircle(x, y, dx, dy, g.x, g.y, 17);
+    if(t !== null && t < bestT){ bestT = t; kind = 'target'; obj = g; }
+  }
+
+  // 画布边界就是房间的四壁
+  const et = rayRectExit(x, y, dx, dy, ROOM);
+  if(et !== null && et < bestT){ bestT = et; kind = 'edge'; obj = null; }
+  if(kind === null){
+    out.push({ x1:x, y1:y, x2:x + dx * 1200, y2:y + dy * 1200, kind:'none' });
+    return;
+  }
+
+  const hx = x + dx * bestT, hy = y + dy * bestT;
+  out.push({ x1:x, y1:y, x2:hx, y2:hy, kind });
+
+  if(kind === 'mirror'){
+    // 关于镜面直线做反射：θ' = 2m - θ
+    const th = Math.atan2(dy, dx);
+    const nth = 2 * obj.a - th;
+    const ndx = Math.cos(nth), ndy = Math.sin(nth);
+    cast(hx + ndx * 0.6, hy + ndy * 0.6, ndx, ndy, out, depth + 1);
+  } else if(kind === 'splitter'){
+    // 从分光镜中心往外让开半径，否则同一束光会反复打在同一块分光镜上，越分越多
+    const R = 15;
+    cast(obj.x + dx * R, obj.y + dy * R, dx, dy, out, depth + 1);
+    // 右转 90°
+    const pdx = -dy, pdy = dx;
+    cast(obj.x + pdx * R, obj.y + pdy * R, pdx, pdy, out, depth + 1);
+  } else if(kind === 'target'){
+    obj.lit = true;
+  }
+}
+
+/* ---------------- 关卡装载 ---------------- */
+function load(i){
+  S.level = i;
+  L = LEVELS[i];
+  emitter = { x:L.emitter.x, y:L.emitter.y, a:L.emitter.a };
+  walls = L.walls.map(w => w.slice());
+  mirrors = L.mirrors.map(m => ({ x:m.x, y:m.y, a:m.a, fixed:!!m.fixed, base:m.a }));
+  splitters = (L.splitters || []).map(s => ({ x:s.x, y:s.y }));
+  targets = L.targets.map(t => ({ x:t.x, y:t.y, lit:false, glow:0 }));
+  S.moves = 0;
+  S.win = 0;
+  drag = -1; hover = -1;
+  S.mode = 'play';
+  trace();
+}
+
+/* ---------------- 输入 ---------------- */
+function toCanvas(cx, cy){
+  const r = cvs.getBoundingClientRect();
+  return { x:(cx - r.left) / r.width * VW, y:(cy - r.top) / r.height * VH };
+}
+function mirrorAt(x, y){
+  for(let i=0;i<mirrors.length;i++){
+    const m = mirrors[i];
+    if(Math.hypot(x - m.x, y - m.y) < 34) return i;
+  }
+  return -1;
+}
+function pointMirror(i, x, y){
+  const m = mirrors[i];
+  if(m.fixed) return;
+  // 镜面就摆在你拖出去的那条线上，弹一下就知道该怎么斜
+  const a = Math.atan2(y - m.y, x - m.x);
+  const na = angNorm(a);
+  if(Math.abs(angNorm(na - m.a)) > 0.0015){ S.moves++; }
+  m.a = na;
+  trace();
+}
+
+addEventListener('mousemove', e => {
+  const p = toCanvas(e.clientX, e.clientY);
+  if(drag >= 0){ pointMirror(drag, p.x, p.y); return; }
+  if(S.mode === 'play') hover = mirrorAt(p.x, p.y);
+});
+addEventListener('mousedown', e => {
+  if(e.button !== 0) return;
+  if(S.mode === 'menu'){ load(0); return; }
+  if(S.mode === 'clear'){
+    if(S.level + 1 >= LEVELS.length){ S.mode = 'menu'; S.solved = 0; }
+    else load(S.level + 1);
+    return;
+  }
+  if(S.mode !== 'play') return;
+  const p = toCanvas(e.clientX, e.clientY);
+  const i = mirrorAt(p.x, p.y);
+  if(i >= 0 && !mirrors[i].fixed){
+    drag = i; sel = i;
+    cvs.style.cursor = 'grabbing';
+    tone(420, 520, 0.05, 'sine', 0.05);
+  }
+});
+addEventListener('mouseup', () => {
+  if(drag >= 0){ drag = -1; cvs.style.cursor = 'grab'; checkWin(); }
+});
+addEventListener('touchstart', e => {
+  if(e.touches.length){
+    const t = e.touches[0], p = toCanvas(t.clientX, t.clientY);
+    if(S.mode === 'menu'){ load(0); e.preventDefault(); return; }
+    if(S.mode === 'clear'){ addEventListener('touchend', () => {}, { once:true }); load(S.level + 1 >= LEVELS.length ? 0 : S.level + 1); e.preventDefault(); return; }
+    const i = mirrorAt(p.x, p.y);
+    if(i >= 0 && !mirrors[i].fixed){ drag = i; sel = i; }
+  }
+  e.preventDefault();
+}, { passive:false });
+addEventListener('touchmove', e => {
+  if(e.touches.length && drag >= 0){
+    const t = e.touches[0], p = toCanvas(t.clientX, t.clientY);
+    pointMirror(drag, p.x, p.y);
+  }
+  e.preventDefault();
+}, { passive:false });
+addEventListener('touchend', () => { if(drag >= 0){ drag = -1; checkWin(); } });
+
+addEventListener('keydown', e => {
+  const step = e.shiftKey ? Math.PI / 36 : Math.PI / 180;
+  if(e.key === 'ArrowLeft' || e.key === 'ArrowRight'){
+    const idx = hover >= 0 ? hover : sel;
+    if(idx >= 0 && mirrors[idx] && !mirrors[idx].fixed){
+      mirrors[idx].a = angNorm(mirrors[idx].a + (e.key === 'ArrowLeft' ? -step : step));
+      S.moves++; trace(); checkWin(); e.preventDefault();
+    }
+  }
+  if(e.key === 'r' || e.key === 'R'){ load(S.level); }
+  if(e.key === ' ' || e.key === 'Enter'){
+    if(S.mode === 'menu'){ load(0); e.preventDefault(); }
+    else if(S.mode === 'clear'){ load(S.level + 1 >= LEVELS.length ? 0 : S.level + 1); e.preventDefault(); }
+  }
+  if(/^[1-6]$/.test(e.key)){ const i = parseInt(e.key, 10) - 1; if(i < LEVELS.length) load(i); }
+});
+
+/* ---------------- 通关 ---------------- */
+function checkWin(){
+  trace();
+  if(targets.every(t => t.lit)){
+    S.win = 0.001;
+    tone(560, 900, 0.16, 'sine', 0.11);
+    setTimeout(() => tone(760, 1180, 0.20, 'triangle', 0.08), 120);
+  }
+}
+
+/* ---------------- 更新 ---------------- */
+function update(dt){
+  dt = Math.min(dt, 0.033);
+  S.t += dt;
+  for(const g of targets){
+    const want = g.lit ? 1 : 0;
+    g.glow += (want - g.glow) * Math.min(1, dt * 10);
+  }
+  if(S.mode === 'play' && S.win > 0){
+    S.win += dt;
+    if(S.win > 0.75){
+      if(S.level + 1 >= LEVELS.length){ S.mode = 'clear'; S.win = 0; }
+      else { load(S.level + 1); }
+    }
+  }
+}
+
+/* ---------------- 绘制 ---------------- */
+function drawRoom(){
+  const g = ctx.createLinearGradient(0,0,0,VH);
+  g.addColorStop(0, '#0a1220');
+  g.addColorStop(1, '#05080e');
+  ctx.fillStyle = g;
+  ctx.fillRect(0,0,VW,VH);
+
+  ctx.strokeStyle = 'rgba(80,130,190,0.05)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  for(let x=40;x<VW;x+=40){ ctx.moveTo(x,0); ctx.lineTo(x,VH); }
+  for(let y=40;y<VH;y+=40){ ctx.moveTo(0,y); ctx.lineTo(VW,y); }
+  ctx.stroke();
+
+  // 暗角，把注意力收到中间
+  const vg = ctx.createRadialGradient(VW/2, VH/2, VH*0.28, VW/2, VH/2, VH*0.92);
+  vg.addColorStop(0, 'rgba(0,0,0,0)');
+  vg.addColorStop(1, 'rgba(0,0,0,0.55)');
+  ctx.fillStyle = vg;
+  ctx.fillRect(0,0,VW,VH);
+
+  // 房间四壁
+  const rx = ROOM[0], ry = ROOM[1], rw = ROOM[2], rh = ROOM[3];
+  ctx.strokeStyle = 'rgba(96,158,220,0.30)';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(rx, ry, rw, rh);
+  ctx.strokeStyle = 'rgba(120,200,255,0.38)';
+  ctx.lineWidth = 3;
+  const c = 24;
+  ctx.beginPath();
+  ctx.moveTo(rx, ry + c); ctx.lineTo(rx, ry); ctx.lineTo(rx + c, ry);
+  ctx.moveTo(rx + rw - c, ry); ctx.lineTo(rx + rw, ry); ctx.lineTo(rx + rw, ry + c);
+  ctx.moveTo(rx + rw, ry + rh - c); ctx.lineTo(rx + rw, ry + rh); ctx.lineTo(rx + rw - c, ry + rh);
+  ctx.moveTo(rx + c, ry + rh); ctx.lineTo(rx, ry + rh); ctx.lineTo(rx, ry + rh - c);
+  ctx.stroke();
+}
+
+function drawWalls(){
+  for(const w of walls){
+    const [x, y, ww, hh] = w;
+    const g = ctx.createLinearGradient(x, y, x + ww, y + hh);
+    g.addColorStop(0, '#111a26');
+    g.addColorStop(1, '#1a2637');
+    ctx.fillStyle = g;
+    ctx.fillRect(x, y, ww, hh);
+
+    // 顶面高光
+    ctx.fillStyle = 'rgba(130,180,235,0.14)';
+    ctx.fillRect(x, y, ww, 2);
+
+    // 斜纹
+    ctx.save();
+    ctx.beginPath(); ctx.rect(x, y, ww, hh); ctx.clip();
+    ctx.strokeStyle = 'rgba(120,170,225,0.055)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for(let d = -hh; d < ww + hh; d += 11){
+      ctx.moveTo(x + d, y + hh); ctx.lineTo(x + d + hh, y);
+    }
+    ctx.stroke();
+    ctx.restore();
+
+    ctx.strokeStyle = 'rgba(130,180,235,0.42)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(x + 0.5, y + 0.5, ww - 1, hh - 1);
+  }
+}
+
+function drawBeams(){
+  if(!beams.length) return;
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+
+  // 外发光
+  ctx.strokeStyle = 'rgba(90,210,255,0.14)';
+  ctx.lineWidth = 9;
+  ctx.beginPath();
+  for(const b of beams){ ctx.moveTo(b.x1, b.y1); ctx.lineTo(b.x2, b.y2); }
+  ctx.stroke();
+
+  // 主体
+  ctx.strokeStyle = 'rgba(150,240,255,0.85)';
+  ctx.lineWidth = 2.2;
+  ctx.beginPath();
+  for(const b of beams){ ctx.moveTo(b.x1, b.y1); ctx.lineTo(b.x2, b.y2); }
+  ctx.stroke();
+
+  // 流动的光点
+  const t = S.t * 190;
+  ctx.fillStyle = 'rgba(220,255,255,0.9)';
+  for(const b of beams){
+    const len = Math.hypot(b.x2 - b.x1, b.y2 - b.y1);
+    if(len < 12) continue;
+    const nx = (b.x2 - b.x1) / len, ny = (b.y2 - b.y1) / len;
+    const off = (t % 46);
+    for(let d = off; d < len; d += 46){
+      ctx.beginPath();
+      ctx.arc(b.x1 + nx * d, b.y1 + ny * d, 1.9, 0, TAU);
+      ctx.fill();
+    }
+  }
+  ctx.restore();
+}
+
+function drawEmitter(){
+  const e = emitter;
+  ctx.save();
+  ctx.translate(e.x, e.y);
+
+  ctx.globalCompositeOperation = 'lighter';
+  const g = ctx.createRadialGradient(0,0,2,0,0,40);
+  g.addColorStop(0, 'rgba(150,240,255,0.5)');
+  g.addColorStop(1, 'rgba(150,240,255,0)');
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.arc(0,0,40,0,TAU); ctx.fill();
+  ctx.restore();
+
+  ctx.save();
+  ctx.translate(e.x, e.y);
+  ctx.rotate(e.a);
+  ctx.fillStyle = '#1d2b3d';
+  ctx.strokeStyle = 'rgba(140,220,255,0.55)';
+  ctx.lineWidth = 1.6;
+  ctx.beginPath();
+  if(ctx.roundRect) ctx.roundRect(-16, -13, 32, 26, 6); else ctx.rect(-16,-13,32,26);
+  ctx.fill(); ctx.stroke();
+  ctx.fillStyle = 'rgba(170,245,255,0.95)';
+  ctx.beginPath(); ctx.arc(11, 0, 4.2, 0, TAU); ctx.fill();
+  ctx.restore();
+}
+
+function drawSplitter(s){
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  const g = ctx.createRadialGradient(s.x, s.y, 1, s.x, s.y, 30);
+  g.addColorStop(0, 'rgba(190,170,255,0.36)');
+  g.addColorStop(1, 'rgba(190,170,255,0)');
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.arc(s.x, s.y, 30, 0, TAU); ctx.fill();
+  ctx.restore();
+
+  ctx.save();
+  ctx.translate(s.x, s.y);
+  ctx.rotate(S.t * 0.4);
+  ctx.strokeStyle = 'rgba(200,185,255,0.9)';
+  ctx.fillStyle = 'rgba(120,105,200,0.25)';
+  ctx.lineWidth = 1.8;
+  ctx.beginPath();
+  ctx.moveTo(0, -12); ctx.lineTo(11, 0); ctx.lineTo(0, 12); ctx.lineTo(-11, 0);
+  ctx.closePath();
+  ctx.fill(); ctx.stroke();
+  ctx.restore();
+}
+
+function drawMirror(m, i){
+  const hx = Math.cos(m.a) * MIRROR_LEN / 2, hy = Math.sin(m.a) * MIRROR_LEN / 2;
+  const active = (i === drag || i === hover || i === sel);
+
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  ctx.strokeStyle = active ? 'rgba(160,240,255,0.30)' : 'rgba(150,220,255,0.16)';
+  ctx.lineWidth = 12;
+  ctx.beginPath(); ctx.moveTo(m.x - hx, m.y - hy); ctx.lineTo(m.x + hx, m.y + hy);
+  ctx.stroke();
+  ctx.restore();
+
+  // 镜面
+  const grd = ctx.createLinearGradient(m.x - hx, m.y - hy, m.x + hx, m.y + hy);
+  grd.addColorStop(0, 'rgba(230,248,255,0.95)');
+  grd.addColorStop(0.5, 'rgba(150,215,245,0.85)');
+  grd.addColorStop(1, 'rgba(230,248,255,0.95)');
+  ctx.strokeStyle = grd;
+  ctx.lineWidth = 5;
+  ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(m.x - hx, m.y - hy); ctx.lineTo(m.x + hx, m.y + hy);
+  ctx.stroke();
+
+  // 背面
+  ctx.strokeStyle = 'rgba(40,70,110,0.9)';
+  ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(m.x - hx, m.y - hy + 4); ctx.lineTo(m.x + hx, m.y + hy + 4);
+  ctx.stroke();
+
+  // 转动把
+  ctx.fillStyle = m.fixed ? 'rgba(150,170,190,0.85)' : (active ? '#9ff0ff' : 'rgba(150,220,255,0.7)');
+  ctx.beginPath(); ctx.arc(m.x, m.y, m.fixed ? 4 : 5.2, 0, TAU); ctx.fill();
+  if(!m.fixed){
+    ctx.strokeStyle = 'rgba(150,220,255,0.35)';
+    ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.arc(m.x, m.y, 11, 0, TAU); ctx.stroke();
+  }
+
+  if(active && !m.fixed){
+    // 角度提示
+    ctx.save();
+    ctx.strokeStyle = 'rgba(150,230,255,0.20)';
+    ctx.setLineDash([3, 5]);
+    ctx.beginPath(); ctx.arc(m.x, m.y, 46, 0, TAU); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+  }
+}
+
+function drawTarget(g){
+  const lit = g.glow;
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  const rad = 26 + lit * 16;
+  const rg = ctx.createRadialGradient(g.x, g.y, 1, g.x, g.y, rad);
+  rg.addColorStop(0, `rgba(120,255,200,${0.16 + 0.5 * lit})`);
+  rg.addColorStop(1, 'rgba(120,255,200,0)');
+  ctx.fillStyle = rg;
+  ctx.beginPath(); ctx.arc(g.x, g.y, rad, 0, TAU); ctx.fill();
+  ctx.restore();
+
+  ctx.strokeStyle = lit > 0.5 ? '#7dffc4' : 'rgba(130,190,220,0.5)';
+  ctx.lineWidth = 2.2;
+  ctx.beginPath(); ctx.arc(g.x, g.y, 15, 0, TAU); ctx.stroke();
+  ctx.strokeStyle = lit > 0.5 ? 'rgba(125,255,196,0.45)' : 'rgba(130,190,220,0.18)';
+  ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.arc(g.x, g.y, 21, 0, TAU); ctx.stroke();
+  ctx.fillStyle = lit > 0.5 ? `rgba(160,255,215,${0.25 + 0.5 * lit})` : 'rgba(120,170,200,0.18)';
+  ctx.beginPath(); ctx.arc(g.x, g.y, 7, 0, TAU); ctx.fill();
+}
+
+function drawHUD(){
+  ctx.save();
+  ctx.textBaseline = 'middle';
+  ctx.font = '600 14px ui-monospace,SFMono-Regular,Menlo,monospace';
+  ctx.fillStyle = 'rgba(150,200,235,0.55)';
+  ctx.textAlign = 'left';
+  ctx.fillText(L.name, 34, 34);
+
+  ctx.textAlign = 'right';
+  const done = targets.filter(t => t.lit).length;
+  ctx.fillStyle = done === targets.length ? '#7dffc4' : 'rgba(150,200,235,0.55)';
+  ctx.fillText(`接收器 ${done}/${targets.length}`, VW - 34, 34);
+
+  ctx.textAlign = 'left';
+  ctx.font = '500 12px ui-monospace,SFMono-Regular,Menlo,monospace';
+  ctx.fillStyle = 'rgba(140,180,215,0.32)';
+  ctx.fillText('拖动镜子改变角度　·　选中后 ← → 微调（Shift 一次 5°）　·　R 重置　·　1-6 跳关', 34, VH - 28);
+  ctx.restore();
+}
+
+/* 菜单背景：光在房间四周跑圈 */
+const MENU_PATH = [[110,566],[850,566],[850,120],[110,120],[110,566]];
+function menuPathPoint(u){
+  const segs = [];
+  let total = 0;
+  for(let i=0;i<MENU_PATH.length-1;i++){
+    const a = MENU_PATH[i], b = MENU_PATH[i+1];
+    const d = Math.hypot(b[0]-a[0], b[1]-a[1]);
+    segs.push({ a, b, d }); total += d;
+  }
+  let t = ((u % 1) + 1) % 1 * total;
+  for(const sg of segs){
+    if(t <= sg.d){
+      const k = sg.d < 1e-6 ? 0 : t / sg.d;
+      return { x: sg.a[0] + (sg.b[0]-sg.a[0]) * k, y: sg.a[1] + (sg.b[1]-sg.a[1]) * k };
+    }
+    t -= sg.d;
+  }
+  return { x: MENU_PATH[0][0], y: MENU_PATH[0][1] };
+}
+function drawMenuBg(){
+  ctx.save();
+  // 轨道
+  ctx.strokeStyle = 'rgba(120,205,255,0.10)';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(MENU_PATH[0][0], MENU_PATH[0][1]);
+  for(let i=1;i<MENU_PATH.length;i++) ctx.lineTo(MENU_PATH[i][0], MENU_PATH[i][1]);
+  ctx.stroke();
+
+  // 四角的 45° 小镜片
+  ctx.strokeStyle = 'rgba(150,225,255,0.22)';
+  ctx.lineWidth = 3;
+  ctx.lineCap = 'round';
+  for(const [x, y, sx, sy] of [[110,566,1,-1],[850,566,-1,-1],[850,120,-1,1],[110,120,1,1]]){
+    ctx.beginPath();
+    ctx.moveTo(x - 11 * sx, y + 11 * sy);
+    ctx.lineTo(x + 11 * sx, y - 11 * sy);
+    ctx.stroke();
+  }
+
+  // 跑动的光点 + 拖尾
+  ctx.globalCompositeOperation = 'lighter';
+  for(let c=0;c<3;c++){
+    const head = S.t * 0.09 + c / 3;
+    const N = 40;
+    for(let k=0;k<N;k++){
+      const u = head - k * 0.0009;
+      const p = menuPathPoint(u);
+      const f = 1 - k / N;
+      ctx.fillStyle = `rgba(175,240,255,${0.30 * f * f})`;
+      ctx.beginPath(); ctx.arc(p.x, p.y, 0.6 + 1.7 * f, 0, TAU); ctx.fill();
+    }
+  }
+  ctx.restore();
+}
+
+function drawMenu(){
+  drawMenuBg();
+  ctx.save();
+  ctx.textAlign = 'center';
+  const g = ctx.createRadialGradient(VW/2, VH*0.38, 20, VW/2, VH*0.42, 440);
+  g.addColorStop(0, 'rgba(90,190,255,0.10)');
+  g.addColorStop(1, 'rgba(90,190,255,0)');
+  ctx.fillStyle = g; ctx.fillRect(0,0,VW,VH);
+
+  ctx.fillStyle = '#eafaff';
+  ctx.font = '800 78px -apple-system,"PingFang SC",sans-serif';
+  ctx.fillText('折 光', VW/2, VH*0.38 - 16);
+  ctx.fillStyle = 'rgba(150,210,245,0.6)';
+  ctx.font = '500 15px ui-monospace,Menlo,monospace';
+  ctx.fillText('R E F R A C T', VW/2, VH*0.38 + 26);
+
+  ctx.fillStyle = 'rgba(185,220,250,0.8)';
+  ctx.font = '400 16px -apple-system,"PingFang SC",sans-serif';
+  ctx.fillText('转动镜子，把光送进接收器。光不会穿墙，只会拐弯。', VW/2, VH*0.38 + 84);
+  ctx.fillStyle = 'rgba(150,195,235,0.5)';
+  ctx.font = '400 14px -apple-system,"PingFang SC",sans-serif';
+  ctx.fillText('拖动镜子 = 转角度　·　分光镜会把一束光劈成两束', VW/2, VH*0.38 + 112);
+
+  const pulse = 0.55 + 0.45 * Math.sin(S.t * 3.2);
+  ctx.fillStyle = `rgba(150,232,255,${pulse})`;
+  ctx.font = '600 20px -apple-system,"PingFang SC",sans-serif';
+  ctx.fillText('点击开始', VW/2, VH*0.80);
+  ctx.restore();
+}
+
+function drawClear(){
+  ctx.save();
+  ctx.fillStyle = 'rgba(4,7,13,0.82)';
+  ctx.fillRect(0,0,VW,VH);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#7dffc4';
+  ctx.font = '800 56px -apple-system,"PingFang SC",sans-serif';
+  ctx.fillText('全 部 通 关', VW/2, VH*0.40);
+  ctx.fillStyle = 'rgba(180,220,250,0.7)';
+  ctx.font = '400 16px -apple-system,"PingFang SC",sans-serif';
+  ctx.fillText('六条光路都接上了。想从头再来一遍，点一下就行。', VW/2, VH*0.40 + 52);
+  const pulse = 0.55 + 0.45 * Math.sin(S.t * 3.4);
+  ctx.fillStyle = `rgba(150,232,255,${pulse})`;
+  ctx.font = '600 19px -apple-system,"PingFang SC",sans-serif';
+  ctx.fillText('点击 / 空格 重新开始', VW/2, VH*0.72);
+  ctx.restore();
+}
+
+function render(){
+  drawRoom();
+  if(S.mode !== 'menu'){
+    drawBeams();
+    drawWalls();
+    for(const s of splitters) drawSplitter(s);
+    for(const t of targets) drawTarget(t);
+    drawEmitter();
+    for(let i=0;i<mirrors.length;i++) drawMirror(mirrors[i], i);
+    drawHUD();
+
+    if(S.win > 0 && S.mode === 'play'){
+      const a = Math.min(1, S.win * 3);
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.fillStyle = `rgba(120,255,200,${0.10 * a})`;
+      ctx.fillRect(0,0,VW,VH);
+      ctx.restore();
+      ctx.save();
+      ctx.textAlign = 'center';
+      ctx.fillStyle = `rgba(125,255,196,${a})`;
+      ctx.font = '700 30px -apple-system,"PingFang SC",sans-serif';
+      ctx.fillText('通路', VW/2, VH*0.5 - 90);
+      ctx.restore();
+    }
+  }
+
+  const vg = ctx.createRadialGradient(VW/2, VH/2, VH*0.36, VW/2, VH/2, VH*0.94);
+  vg.addColorStop(0, 'rgba(0,0,0,0)');
+  vg.addColorStop(1, 'rgba(0,0,0,0.5)');
+  ctx.fillStyle = vg;
+  ctx.fillRect(0,0,VW,VH);
+
+  if(S.mode === 'menu') drawMenu();
+  else if(S.mode === 'clear') drawClear();
+}
+
+/* ---------------- 主循环 ---------------- */
+let last = performance.now();
+function loop(now){
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  update(dt);
+  render();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+
+/* ---------------- 调试接口 ---------------- */
+window.__dbg = {
+  get S(){ return S; }, get mirrors(){ return mirrors; }, get targets(){ return targets; },
+  get beams(){ return beams; }, get level(){ return L; },
+  LEVELS, load, trace, update, render, checkWin,
+  step(n, dt){ for(let i=0;i<n;i++) update(dt || 1/60); render(); },
+  setAngle(i, a){ mirrors[i].a = a; trace(); },
+  applySolution(){ mirrors.forEach((m,i) => { if(!m.fixed) m.a = L.solution[i]; }); trace(); },
+  // 逐关验证：用关卡自带解，看接收器是否全亮；并检查无障碍解、非解不误判
+  verify(){
+    const out = [];
+    for(let i=0;i<LEVELS.length;i++){
+      const save = S.level;
+      load(i);
+      const initialLit = targets.filter(t => t.lit).length;   // 开局不能已经是对的
+      applySolutionAngles();
+      const lits = targets.filter(t => t.lit).length;
+      const segs = beams.length;
+      // 把镜子再拧 30°，应该不再全亮（说明这关真的需要动脑子）
+      mirrors.forEach(m => { if(!m.fixed) m.a += Math.PI / 6; });
+      trace();
+      const brokenLits = targets.filter(t => t.lit).length;
+      out.push({ level:i+1, targets:targets.length, initialLit, lit:lits,
+                 disturbedLit:brokenLits, segments:segs,
+                 ok: lits === targets.length && brokenLits < targets.length && initialLit < targets.length });
+      S.level = save;
+    }
+    load(S.level);
+    return out;
+  }
+};
+function applySolutionAngles(){
+  mirrors.forEach((m, i) => { if(L.solution[i] !== undefined) m.a = L.solution[i]; });
+  trace();
+}
+})();
+</script>
+</body>
+</html>
