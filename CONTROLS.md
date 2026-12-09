@@ -1,12 +1,17 @@
 # Gamepad / TV remote mapping
 
-Injected at runtime via `assets/bridge.js` + `MainActivity` key/axis handling. Game HTML files are not modified.
+Injected at runtime via `assets/bridge.js` + `MainActivity` key/axis handling. The shell loads `https://binbot.cn/play/games/` and does not modify game HTML.
 
-## Catalog (`games/index.html`)
+## Catalog (`https://binbot.cn/play/games/`)
 
 - D-pad / left stick: move focus between cards (visible `tv-focus` ring)
 - A / OK / Enter / Center: open selected game
 - B / Back: exit app
+
+## Load failure
+
+- A / OK / Enter / Center: retry the failed URL (http://binbot.cn is upgraded to https)
+- B / Back: exit if the catalog itself failed; otherwise return to the catalog
 
 ## Per game
 

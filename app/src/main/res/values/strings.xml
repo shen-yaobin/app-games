@@ -1,4 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">游戏总库</string>
+    <string name="load_error_catalog">连不上游戏总库\n请检查网络后重试</string>
+    <string name="load_error_page">页面加载失败\n确认键重试，返回键回到总库</string>
+    <string name="retry">重试</string>
 </resources>

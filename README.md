@@ -1,14 +1,16 @@
 # games.apk
 
-小米电视 / Android TV 上的「游戏总库」客户端。打开即离线浏览 [shen-yaobin/games](https://github.com/shen-yaobin/games) 里的单文件 HTML 小游戏，可用手柄或电视遥控器选择并游玩。
+小米电视 / Android TV 上的「游戏总库」客户端。打开即从 [https://binbot.cn/play/games/](https://binbot.cn/play/games/) 加载 [shen-yaobin/games](https://github.com/shen-yaobin/games) 的线上版本，可用手柄或电视遥控器选择并游玩。APK 不打包游戏页面；服务器更新后，电视按普通 HTTP 缓存头重新取页面，不必重装。
 
 ## 功能
 
-- 内置整包游戏静态资源（离线可玩）
+- 启动加载 `https://binbot.cn/play/games/`（`http://binbot.cn` 会改写成 https，不放开全局明文流量）
+- 缓存策略为 `LOAD_DEFAULT`，遵守响应里的 `Cache-Control` / `ETag`，不做离线整包缓存
+- 断网或主框架加载失败时显示全屏提示，确认键 / A 重试；目录失败时返回键退出，游戏页失败时返回键回目录
 - Leanback + 普通 LAUNCHER，可在小米电视桌面显示
 - 横屏沉浸全屏
 - 总库：方向键 / 左摇杆切换卡片焦点，A / 确认进入
-- 游戏内：按各游戏输入做手柄桥接（不改游戏源文件，运行时注入 `bridge.js`）
+- 游戏内：按各游戏输入做手柄桥接（不改游戏源文件，页面加载完成后注入 `assets/bridge.js`）
 - B / 返回：从游戏回到总库；总库再按则退出
 
 ## 手柄映射（摘要）
@@ -33,9 +35,9 @@
 # 产物：app/build/outputs/apk/debug/app-debug.apk
 ```
 
-## 更新游戏包
+## 更新游戏
 
-用最新的 [games](https://github.com/shen-yaobin/games) 仓库内容覆盖 `app/src/main/assets/games/`，再重新打包。
+改服务器上的 [games](https://github.com/shen-yaobin/games) 发布即可。站点对 HTML 下发 `Cache-Control: no-cache`，电视下次打开会向服务器确认，不用重新打包。
 
 ## 包名
 
