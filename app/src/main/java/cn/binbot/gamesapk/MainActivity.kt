@@ -1,27 +1,41 @@
 package cn.binbot.gamesapk
 
 import android.annotation.SuppressLint
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.net.http.SslError
 import androidx.appcompat.app.AppCompatActivity
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.hypot
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
+    private lateinit var errorPanel: View
+    private lateinit var errorText: android.widget.TextView
+    private lateinit var retryButton: View
     private var bridgeReady = false
     private var pageMode: String = "catalog"
     private var isCatalog = true
+    private var errorVisible = false
+    private var mainFrameFailed = false
+    private var failedUrl: String? = null
 
     private var leftX = 0f
     private var leftY = 0f
@@ -34,7 +48,7 @@ class MainActivity : AppCompatActivity() {
     private var aHeld = false
     private var cursorRafPosted = false
 
-    private val catalogUrl = "file:///android_asset/games/index.html"
+    private val catalogUrl = "https://binbot.cn/play/games/"
 
     private val tickRunnable = object : Runnable {
         override fun run() {
@@ -53,33 +67,37 @@ class MainActivity : AppCompatActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         enterImmersive()
 
-        webView = WebView(this).apply {
-            setBackgroundColor(0xFF05070C.toInt())
-            isFocusable = true
-            isFocusableInTouchMode = true
-            overScrollMode = View.OVER_SCROLL_NEVER
-        }
-        setContentView(webView)
+        setContentView(R.layout.activity_main)
+        webView = findViewById(R.id.web)
+        errorPanel = findViewById(R.id.error_panel)
+        errorText = findViewById(R.id.error_message)
+        retryButton = findViewById(R.id.retry)
+        retryButton.setOnClickListener { retry() }
+
+        webView.setBackgroundColor(0xFF05070C.toInt())
+        webView.isFocusable = true
+        webView.isFocusableInTouchMode = true
+        webView.overScrollMode = View.OVER_SCROLL_NEVER
 
         val settings = webView.settings
         settings.javaScriptEnabled = true
         settings.domStorageEnabled = true
-        settings.allowFileAccess = true
-        settings.allowContentAccess = true
+        settings.allowFileAccess = false
+        settings.allowContentAccess = false
         settings.mediaPlaybackRequiresUserGesture = false
+        // Follow ordinary HTTP cache headers. The catalog sends Cache-Control: no-cache.
         settings.cacheMode = WebSettings.LOAD_DEFAULT
         settings.useWideViewPort = true
         settings.loadWithOverviewMode = true
         settings.builtInZoomControls = false
         settings.displayZoomControls = false
-        settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+        settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
         WebView.setWebContentsDebuggingEnabled(true)
 
         webView.webChromeClient = WebChromeClient()
         webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-                val url = request.url?.toString().orEmpty()
-                return handleNav(url)
+                return handleNav(request.url?.toString().orEmpty())
             }
 
             @Deprecated("Deprecated in Java")
@@ -87,8 +105,57 @@ class MainActivity : AppCompatActivity() {
                 return handleNav(url)
             }
 
+            override fun shouldInterceptRequest(
+                view: WebView,
+                request: WebResourceRequest
+            ): WebResourceResponse? {
+                return upgradeCleartext(request)
+            }
+
+            override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
+                if (errorVisible) return
+                mainFrameFailed = false
+                bridgeReady = false
+                isCatalog = isCatalogUrl(url)
+            }
+
             override fun onPageFinished(view: WebView, url: String) {
+                if (errorVisible || mainFrameFailed) return
+                hideError()
                 injectBridge(url)
+            }
+
+            override fun onReceivedError(
+                view: WebView,
+                request: WebResourceRequest,
+                error: android.webkit.WebResourceError
+            ) {
+                if (request.isForMainFrame) showError(request.url?.toString())
+            }
+
+            @Deprecated("Deprecated in Java")
+            override fun onReceivedError(
+                view: WebView,
+                errorCode: Int,
+                description: String?,
+                failingUrl: String?
+            ) {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) showError(failingUrl)
+            }
+
+            override fun onReceivedHttpError(
+                view: WebView,
+                request: WebResourceRequest,
+                errorResponse: WebResourceResponse
+            ) {
+                if (request.isForMainFrame && errorResponse.statusCode >= 400) {
+                    showError(request.url?.toString())
+                }
+            }
+
+            override fun onReceivedSslError(view: WebView, handler: SslErrorHandler, error: SslError) {
+                handler.cancel()
+                showError(error.url)
             }
         }
 
@@ -97,30 +164,135 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun handleNav(url: String): Boolean {
-        // Block leaving assets / external links (admin doubao etc.)
-        if (url.startsWith("file:///android_asset/games/")) {
-            return false
-        }
-        if (url.startsWith("file://")) {
-            // stay inside
+        if (url.isEmpty()) return true
+        val upgraded = upgradeBinbotHttps(url)
+        if (upgraded != url) {
+            webView.loadUrl(upgraded)
             return true
         }
-        // ignore http(s) from links.json / admin
+        val scheme = Uri.parse(url).scheme?.lowercase(Locale.US)
+        if (scheme == "https" || scheme == "about" || scheme == "data" ||
+            scheme == "javascript" || scheme == "blob"
+        ) {
+            return false
+        }
+        if (scheme == "http") showError(url)
         return true
     }
 
-    private fun injectBridge(url: String) {
-        isCatalog = url.contains("/games/index.html") ||
-            url.matches(Regex(".*|/games/?$")) ||
-            (url.contains("/android_asset/games") && !url.contains("/games/countershot") &&
-                !url.contains("/games/collide") && !url.contains("/games/onestep") &&
-                !url.contains("/games/hook") && !url.contains("/games/slip") &&
-                !url.contains("/games/snakeroyale") && !url.contains("/games/refract") &&
-                !url.contains("/games/crossy") && !url.contains("admin.html"))
+    private fun isBinbotHost(host: String?): Boolean {
+        val h = host?.lowercase(Locale.US) ?: return false
+        return h == "binbot.cn" || h.endsWith(".binbot.cn")
+    }
 
-        // more reliable parse
-        isCatalog = url.endsWith("/games/index.html") || url.endsWith("/games/") ||
-            url.endsWith("/games") || url == catalogUrl
+    private fun upgradeBinbotHttps(url: String): String {
+        val uri = Uri.parse(url)
+        if (!uri.scheme.equals("http", ignoreCase = true)) return url
+        if (!isBinbotHost(uri.host)) return url
+        return uri.buildUpon().scheme("https").build().toString()
+    }
+
+    private fun isCatalogUrl(url: String): Boolean {
+        val uri = Uri.parse(url)
+        val scheme = uri.scheme?.lowercase(Locale.US)
+        if (scheme != "https" && scheme != "http") return false
+        if (!isBinbotHost(uri.host)) return false
+        val trimmed = (uri.path ?: return false).trimEnd('/')
+        return trimmed.endsWith("/games") || trimmed.endsWith("/games/index.html")
+    }
+
+    private fun upgradeCleartext(request: WebResourceRequest): WebResourceResponse? {
+        val raw = request.url?.toString() ?: return null
+        val upgraded = upgradeBinbotHttps(raw)
+        if (upgraded == raw) return null
+        val method = (request.method ?: "GET").uppercase(Locale.US)
+        if (method != "GET" && method != "HEAD") return null
+        return try {
+            val conn = openHttps(upgraded, method, request)
+            val code = conn.responseCode
+            if (code < 100) return null
+            val stream = (if (code >= 400) conn.errorStream ?: conn.inputStream else conn.inputStream)
+                ?: java.io.ByteArrayInputStream(ByteArray(0))
+            val contentType = conn.contentType ?: "application/octet-stream"
+            val mime = contentType.substringBefore(';').trim().ifEmpty { "application/octet-stream" }
+            val charset = Regex("charset=([\\w.-]+)", RegexOption.IGNORE_CASE)
+                .find(contentType)?.groupValues?.getOrNull(1)
+            val headers = linkedMapOf<String, String>()
+            for ((key, values) in conn.headerFields) {
+                if (key.isNullOrBlank() || values.isNullOrEmpty()) continue
+                if (key.equals("Content-Encoding", true) ||
+                    key.equals("Content-Length", true) ||
+                    key.equals("Transfer-Encoding", true)
+                ) continue
+                headers[key] = values.joinToString(",")
+            }
+            val reason = conn.responseMessage?.takeIf { it.isNotBlank() } ?: "OK"
+            WebResourceResponse(mime, charset, code, reason, headers, stream)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun openHttps(startUrl: String, method: String, request: WebResourceRequest): HttpURLConnection {
+        var current = startUrl
+        for (hop in 0 until 5) {
+            val conn = (URL(current).openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = false
+                connectTimeout = 15000
+                readTimeout = 20000
+                requestMethod = method
+                for ((key, value) in request.requestHeaders) {
+                    if (key.equals("Host", true) || key.equals("Content-Length", true)) continue
+                    setRequestProperty(key, value)
+                }
+            }
+            val code = conn.responseCode
+            if (code !in 300..399) return conn
+            val loc = conn.getHeaderField("Location")
+            conn.disconnect()
+            if (loc.isNullOrBlank()) throw java.io.IOException("redirect without location")
+            val next = upgradeBinbotHttps(URL(URL(current), loc).toString())
+            if (!next.startsWith("https://")) throw java.io.IOException("cleartext redirect")
+            current = next
+        }
+        throw java.io.IOException("too many redirects")
+    }
+
+    private fun showError(url: String?) {
+        mainFrameFailed = true
+        bridgeReady = false
+        failedUrl = url
+        val catalog = url.isNullOrEmpty() || isCatalogUrl(url)
+        errorText.setText(if (catalog) R.string.load_error_catalog else R.string.load_error_page)
+        errorVisible = true
+        errorPanel.visibility = View.VISIBLE
+        retryButton.post { retryButton.requestFocus() }
+    }
+
+    private fun hideError() {
+        errorVisible = false
+        errorPanel.visibility = View.GONE
+        webView.requestFocus()
+    }
+
+    private fun retry() {
+        val target = upgradeBinbotHttps(failedUrl ?: catalogUrl)
+        clearAllHeld()
+        mainFrameFailed = false
+        hideError()
+        webView.loadUrl(target)
+    }
+
+    private fun isConfirmKey(keyCode: Int): Boolean {
+        return keyCode == KeyEvent.KEYCODE_DPAD_CENTER ||
+            keyCode == KeyEvent.KEYCODE_ENTER ||
+            keyCode == KeyEvent.KEYCODE_BUTTON_A ||
+            keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER ||
+            keyCode == KeyEvent.KEYCODE_SPACE
+    }
+
+    private fun injectBridge(url: String) {
+        isCatalog = isCatalogUrl(url)
 
         val js = try {
             assets.open("bridge.js").bufferedReader().use { it.readText() }
@@ -158,9 +330,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onBackPressed() {
-        if (!isCatalog && webView.canGoBack()) {
-            // Prefer catalog root over history stack noise
-            goCatalog()
+        if (errorVisible) {
+            val url = failedUrl
+            if (url.isNullOrEmpty() || isCatalogUrl(url)) {
+                @Suppress("DEPRECATION")
+                super.onBackPressed()
+            } else {
+                goCatalog()
+            }
             return
         }
         if (!isCatalog) {
@@ -173,6 +350,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun goCatalog() {
         clearAllHeld()
+        mainFrameFailed = false
+        failedUrl = null
+        hideError()
         webView.loadUrl(catalogUrl)
     }
 
@@ -203,12 +383,20 @@ class MainActivity : AppCompatActivity() {
         // Back / B
         if (keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_BUTTON_B) {
             if (down && event.repeatCount == 0) {
-                if (isCatalog) {
+                val failed = failedUrl
+                if (errorVisible && (failed.isNullOrEmpty() || isCatalogUrl(failed))) {
                     finish()
-                } else {
+                } else if (errorVisible || !isCatalog) {
                     goCatalog()
+                } else {
+                    finish()
                 }
             }
+            return true
+        }
+
+        if (errorVisible) {
+            if (down && event.repeatCount == 0 && isConfirmKey(keyCode)) retry()
             return true
         }
 
