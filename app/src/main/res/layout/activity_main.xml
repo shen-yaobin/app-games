@@ -4,8 +4,8 @@
     android:layout_height="match_parent"
     android:background="#05070C">
 
-    <WebView
-        android:id="@+id/web"
+    <FrameLayout
+        android:id="@+id/browser_host"
         android:layout_width="match_parent"
         android:layout_height="match_parent" />
 

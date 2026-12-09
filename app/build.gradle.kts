@@ -1,23 +1,28 @@
 plugins {
     id("com.android.application")
-    id("org.jetbrains.kotlin.android")
+    id("com.cefrium") version "0.23.0"
 }
 
 android {
     namespace = "cn.binbot.gamesapk"
-    compileSdk = 34
+    compileSdk = 37
 
     defaultConfig {
-        applicationId = "cn.binbot.gamesapk"
-        minSdk = 21
-        targetSdk = 34
-        versionCode = 2
-        versionName = "1.1.0"
+        applicationId = "cn.binbot.gamesapk.chromium"
+        minSdk = 29
+        targetSdk = 37
+        versionCode = 1
+        versionName = "1.1.0-chromium"
+        ndk {
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+        }
     }
 
     buildTypes {
         release {
+            isDebuggable = false
             isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("debug")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -32,11 +37,11 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-    kotlinOptions {
-        jvmTarget = "17"
-    }
 
     packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
@@ -44,7 +49,9 @@ android {
 }
 
 dependencies {
-    implementation("androidx.core:core-ktx:1.13.1")
+    implementation("com.cefrium:cefrium-sdk:0.23.0")
+    implementation("androidx.core:core-ktx:1.16.0")
     implementation("androidx.appcompat:appcompat:1.7.0")
-    implementation("androidx.leanback:leanback:1.0.0")
+    implementation("androidx.mediarouter:mediarouter:1.7.0")
+    implementation("androidx.browser:browser:1.8.0")
 }

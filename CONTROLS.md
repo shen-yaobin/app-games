@@ -1,6 +1,6 @@
 # Gamepad / TV remote mapping
 
-Injected at runtime via `assets/bridge.js` + `MainActivity` key/axis handling. The shell loads `https://binbot.cn/play/games/` and does not modify game HTML.
+Injected at runtime via `assets/bridge.js` + `MainActivity` key/axis handling, through the bundled Cefrium (Chromium) `evaluateJavaScript` API. The shell loads `https://binbot.cn/play/games/` and does not modify game HTML.
 
 ## Catalog (`https://binbot.cn/play/games/`)
 

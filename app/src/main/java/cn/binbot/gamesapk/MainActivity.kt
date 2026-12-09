@@ -1,32 +1,32 @@
 package cn.binbot.gamesapk
 
-import android.annotation.SuppressLint
 import android.net.Uri
-import android.os.Build
 import android.os.Bundle
+import android.util.Log
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
-import android.webkit.SslErrorHandler
-import android.webkit.WebChromeClient
-import android.webkit.WebResourceRequest
-import android.webkit.WebResourceResponse
-import android.webkit.WebSettings
-import android.webkit.WebView
-import android.webkit.WebViewClient
-import android.net.http.SslError
+import android.webkit.ValueCallback
+import android.widget.FrameLayout
 import androidx.appcompat.app.AppCompatActivity
-import java.net.HttpURLConnection
-import java.net.URL
+import com.cefrium.CefriumBrowser
+import com.cefrium.CefriumLoadError
+import com.cefrium.CefriumNavigationClient
+import com.cefrium.CefriumNavigationRequest
+import com.cefrium.CefriumRequestChange
+import com.cefrium.CefriumResourceInterceptor
+import com.cefrium.CefriumSslError
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.hypot
 
 class MainActivity : AppCompatActivity() {
 
-    private lateinit var webView: WebView
+    private lateinit var browserHost: FrameLayout
+    private var browser: CefriumBrowser? = null
     private lateinit var errorPanel: View
     private lateinit var errorText: android.widget.TextView
     private lateinit var retryButton: View
@@ -54,120 +54,105 @@ class MainActivity : AppCompatActivity() {
         override fun run() {
             applyAnalog()
             if (needsAnalogTick()) {
-                webView.postDelayed(this, 16L)
+                browserHost.postDelayed(this, 16L)
             } else {
                 cursorRafPosted = false
             }
         }
     }
 
-    @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         enterImmersive()
 
         setContentView(R.layout.activity_main)
-        webView = findViewById(R.id.web)
+        browserHost = findViewById(R.id.browser_host)
         errorPanel = findViewById(R.id.error_panel)
         errorText = findViewById(R.id.error_message)
         retryButton = findViewById(R.id.retry)
         retryButton.setOnClickListener { retry() }
 
-        webView.setBackgroundColor(0xFF05070C.toInt())
-        webView.isFocusable = true
-        webView.isFocusableInTouchMode = true
-        webView.overScrollMode = View.OVER_SCROLL_NEVER
+        try {
+            val created = CefriumBrowser.createWithSurface(this)
+            browser = created
+            val surface = created.surfaceContainer
+            (surface.parent as? ViewGroup)?.removeView(surface)
+            browserHost.addView(
+                surface,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+            )
+            created.setBackgroundColor(0xFF05070C.toInt())
+            created.setNavigationClient(navigationClient)
+            created.setResourceInterceptor(resourceInterceptor)
+            created.loadUrl(catalogUrl)
+            surface.requestFocus()
+        } catch (error: Throwable) {
+            Log.e(TAG, "Cefrium failed to start", error)
+            showError(catalogUrl)
+        }
+    }
 
-        val settings = webView.settings
-        settings.javaScriptEnabled = true
-        settings.domStorageEnabled = true
-        settings.allowFileAccess = false
-        settings.allowContentAccess = false
-        settings.mediaPlaybackRequiresUserGesture = false
-        // Follow ordinary HTTP cache headers. The catalog sends Cache-Control: no-cache.
-        settings.cacheMode = WebSettings.LOAD_DEFAULT
-        settings.useWideViewPort = true
-        settings.loadWithOverviewMode = true
-        settings.builtInZoomControls = false
-        settings.displayZoomControls = false
-        settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-        WebView.setWebContentsDebuggingEnabled(true)
-
-        webView.webChromeClient = WebChromeClient()
-        webView.webViewClient = object : WebViewClient() {
-            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-                return handleNav(request.url?.toString().orEmpty())
-            }
-
-            @Deprecated("Deprecated in Java")
-            override fun shouldOverrideUrlLoading(view: WebView, url: String): Boolean {
-                return handleNav(url)
-            }
-
-            override fun shouldInterceptRequest(
-                view: WebView,
-                request: WebResourceRequest
-            ): WebResourceResponse? {
-                return upgradeCleartext(request)
-            }
-
-            override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
-                if (errorVisible) return
-                mainFrameFailed = false
-                bridgeReady = false
-                isCatalog = isCatalogUrl(url)
-            }
-
-            override fun onPageFinished(view: WebView, url: String) {
-                if (errorVisible || mainFrameFailed) return
-                hideError()
-                injectBridge(url)
-            }
-
-            override fun onReceivedError(
-                view: WebView,
-                request: WebResourceRequest,
-                error: android.webkit.WebResourceError
-            ) {
-                if (request.isForMainFrame) showError(request.url?.toString())
-            }
-
-            @Deprecated("Deprecated in Java")
-            override fun onReceivedError(
-                view: WebView,
-                errorCode: Int,
-                description: String?,
-                failingUrl: String?
-            ) {
-                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) showError(failingUrl)
-            }
-
-            override fun onReceivedHttpError(
-                view: WebView,
-                request: WebResourceRequest,
-                errorResponse: WebResourceResponse
-            ) {
-                if (request.isForMainFrame && errorResponse.statusCode >= 400) {
-                    showError(request.url?.toString())
-                }
-            }
-
-            override fun onReceivedSslError(view: WebView, handler: SslErrorHandler, error: SslError) {
-                handler.cancel()
-                showError(error.url)
-            }
+    private val navigationClient = object : CefriumNavigationClient {
+        override fun onBeforeNavigate(
+            browser: CefriumBrowser,
+            request: CefriumNavigationRequest
+        ): Boolean {
+            if (!request.isForMainFrame) return false
+            return handleNav(request.url)
         }
 
-        webView.loadUrl(catalogUrl)
-        webView.requestFocus()
+        override fun onLoadStart(browser: CefriumBrowser, url: String) {
+            if (errorVisible) return
+            mainFrameFailed = false
+            bridgeReady = false
+            isCatalog = isCatalogUrl(url)
+        }
+
+        override fun onLoadingStateChanged(
+            browser: CefriumBrowser,
+            loading: Boolean,
+            canGoBack: Boolean,
+            canGoForward: Boolean
+        ) {
+            if (loading || errorVisible || mainFrameFailed) return
+            val url = browser.url?.takeIf { it.isNotBlank() } ?: return
+            hideError()
+            injectBridge(url)
+        }
+
+        override fun onLoadError(browser: CefriumBrowser, error: CefriumLoadError) {
+            showError(error.failedUrl)
+        }
+
+        override fun onSslError(
+            browser: CefriumBrowser,
+            error: CefriumSslError,
+            callback: CefriumBrowser.SslErrorCallback
+        ) {
+            callback.cancel()
+            showError(error.url)
+        }
+    }
+
+    private val resourceInterceptor = object : CefriumResourceInterceptor {
+        override fun onBeforeSendRequest(
+            request: CefriumBrowser.ResourceRequest
+        ): CefriumRequestChange? {
+            val upgraded = upgradeBinbotHttps(request.url)
+            if (upgraded == request.url) return null
+            return CefriumRequestChange().redirectTo(upgraded)
+        }
     }
 
     private fun handleNav(url: String): Boolean {
         if (url.isEmpty()) return true
         val upgraded = upgradeBinbotHttps(url)
         if (upgraded != url) {
-            webView.loadUrl(upgraded)
+            loadPage(upgraded)
             return true
         }
         val scheme = Uri.parse(url).scheme?.lowercase(Locale.US)
@@ -201,63 +186,6 @@ class MainActivity : AppCompatActivity() {
         return trimmed.endsWith("/games") || trimmed.endsWith("/games/index.html")
     }
 
-    private fun upgradeCleartext(request: WebResourceRequest): WebResourceResponse? {
-        val raw = request.url?.toString() ?: return null
-        val upgraded = upgradeBinbotHttps(raw)
-        if (upgraded == raw) return null
-        val method = (request.method ?: "GET").uppercase(Locale.US)
-        if (method != "GET" && method != "HEAD") return null
-        return try {
-            val conn = openHttps(upgraded, method, request)
-            val code = conn.responseCode
-            if (code < 100) return null
-            val stream = (if (code >= 400) conn.errorStream ?: conn.inputStream else conn.inputStream)
-                ?: java.io.ByteArrayInputStream(ByteArray(0))
-            val contentType = conn.contentType ?: "application/octet-stream"
-            val mime = contentType.substringBefore(';').trim().ifEmpty { "application/octet-stream" }
-            val charset = Regex("charset=([\\w.-]+)", RegexOption.IGNORE_CASE)
-                .find(contentType)?.groupValues?.getOrNull(1)
-            val headers = linkedMapOf<String, String>()
-            for ((key, values) in conn.headerFields) {
-                if (key.isNullOrBlank() || values.isNullOrEmpty()) continue
-                if (key.equals("Content-Encoding", true) ||
-                    key.equals("Content-Length", true) ||
-                    key.equals("Transfer-Encoding", true)
-                ) continue
-                headers[key] = values.joinToString(",")
-            }
-            val reason = conn.responseMessage?.takeIf { it.isNotBlank() } ?: "OK"
-            WebResourceResponse(mime, charset, code, reason, headers, stream)
-        } catch (_: Exception) {
-            null
-        }
-    }
-
-    private fun openHttps(startUrl: String, method: String, request: WebResourceRequest): HttpURLConnection {
-        var current = startUrl
-        for (hop in 0 until 5) {
-            val conn = (URL(current).openConnection() as HttpURLConnection).apply {
-                instanceFollowRedirects = false
-                connectTimeout = 15000
-                readTimeout = 20000
-                requestMethod = method
-                for ((key, value) in request.requestHeaders) {
-                    if (key.equals("Host", true) || key.equals("Content-Length", true)) continue
-                    setRequestProperty(key, value)
-                }
-            }
-            val code = conn.responseCode
-            if (code !in 300..399) return conn
-            val loc = conn.getHeaderField("Location")
-            conn.disconnect()
-            if (loc.isNullOrBlank()) throw java.io.IOException("redirect without location")
-            val next = upgradeBinbotHttps(URL(URL(current), loc).toString())
-            if (!next.startsWith("https://")) throw java.io.IOException("cleartext redirect")
-            current = next
-        }
-        throw java.io.IOException("too many redirects")
-    }
-
     private fun showError(url: String?) {
         mainFrameFailed = true
         bridgeReady = false
@@ -272,15 +200,24 @@ class MainActivity : AppCompatActivity() {
     private fun hideError() {
         errorVisible = false
         errorPanel.visibility = View.GONE
-        webView.requestFocus()
+        browser?.surfaceContainer?.requestFocus()
     }
 
     private fun retry() {
-        val target = upgradeBinbotHttps(failedUrl ?: catalogUrl)
+        loadPage(upgradeBinbotHttps(failedUrl ?: catalogUrl))
+    }
+
+    private fun loadPage(url: String) {
         clearAllHeld()
         mainFrameFailed = false
+        failedUrl = null
         hideError()
-        webView.loadUrl(target)
+        val engine = browser
+        if (engine == null) {
+            showError(url)
+            return
+        }
+        engine.loadUrl(url)
     }
 
     private fun isConfirmKey(keyCode: Int): Boolean {
@@ -299,18 +236,22 @@ class MainActivity : AppCompatActivity() {
         } catch (e: Exception) {
             "console.error('bridge missing');"
         }
-        webView.evaluateJavascript(js) {
+        val engine = browser ?: return
+        engine.evaluateJavaScript(js, ValueCallback {
             bridgeReady = true
-            webView.evaluateJavascript(
+            engine.evaluateJavaScript("navigator.userAgent", ValueCallback { ua ->
+                Log.i(TAG, "userAgent=$ua")
+            })
+            engine.evaluateJavaScript(
                 "(function(){try{return JSON.stringify({c:window.__tvBridge&&window.__tvBridge.isCatalog(),m:window.__tvBridge&&window.__tvBridge.mode(),g:window.__tvBridge&&window.__tvBridge.gameId()})}catch(e){return '{}'};})()"
-            ) { raw ->
+            , ValueCallback { raw ->
                 val cleaned = raw?.trim('"')?.replace("\\\"", "\"") ?: "{}"
                 pageMode = Regex("\"m\":\"([^\"]+)\"").find(cleaned)?.groupValues?.getOrNull(1) ?: pageMode
                 val c = Regex("\"c\":(true|false)").find(cleaned)?.groupValues?.getOrNull(1)
                 if (c != null) isCatalog = c == "true"
                 ensureAnalogLoop()
-            }
-        }
+            })
+        })
     }
 
     private fun enterImmersive() {
@@ -349,16 +290,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun goCatalog() {
-        clearAllHeld()
-        mainFrameFailed = false
-        failedUrl = null
-        hideError()
-        webView.loadUrl(catalogUrl)
+        loadPage(catalogUrl)
     }
 
     private fun eval(script: String) {
         if (!bridgeReady) return
-        webView.evaluateJavascript(script, null)
+        browser?.evaluateJavaScript(script)
     }
 
     private fun call(fn: String) {
@@ -563,7 +500,7 @@ class MainActivity : AppCompatActivity() {
     private fun ensureAnalogLoop() {
         if (!cursorRafPosted && needsAnalogTick()) {
             cursorRafPosted = true
-            webView.post(tickRunnable)
+            browserHost.post(tickRunnable)
         }
     }
 
@@ -683,17 +620,22 @@ class MainActivity : AppCompatActivity() {
     override fun onPause() {
         super.onPause()
         clearAllHeld()
-        webView.onPause()
+        browser?.onPause()
     }
 
     override fun onResume() {
         super.onResume()
-        webView.onResume()
+        browser?.onResume()
         enterImmersive()
     }
 
     override fun onDestroy() {
-        webView.destroy()
+        browser?.close()
+        browser = null
         super.onDestroy()
+    }
+
+    companion object {
+        private const val TAG = "GamesChromium"
     }
 }
