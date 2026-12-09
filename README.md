@@ -1,11 +1,11 @@
 # games.apk
 
-小米电视 / Android TV 上的「游戏总库」客户端。打开即从 [https://binbot.cn/play/games/](https://binbot.cn/play/games/) 加载 [shen-yaobin/games](https://github.com/shen-yaobin/games) 的线上版本，可用手柄或电视遥控器选择并游玩。APK 不打包游戏页面；服务器更新后，电视按普通 HTTP 缓存头重新取页面，不必重装。
+小米电视 / Android TV 上的「游戏总库」测试客户端。这一支用 APK 内置的 Cefrium（Chromium）渲染，不使用系统 WebView。打开即从 [https://binbot.cn/play/games/](https://binbot.cn/play/games/) 加载线上游戏，游戏 HTML 不打包。包名 `cn.binbot.gamesapk.chromium`，桌面名称「游戏总库 新内核」，可与系统 WebView 版并存。需要 Android 10（minSdk 29）以及 arm64-v8a、armeabi-v7a 或 x86_64。
 
 ## 功能
 
 - 启动加载 `https://binbot.cn/play/games/`（`http://binbot.cn` 会改写成 https，不放开全局明文流量）
-- 缓存策略为 `LOAD_DEFAULT`，遵守响应里的 `Cache-Control` / `ETag`，不做离线整包缓存
+- 渲染走内置 Chromium，沿用引擎默认 HTTP 缓存（遵守 `Cache-Control` / `ETag`），不做离线整包缓存
 - 断网或主框架加载失败时显示全屏提示，确认键 / A 重试；目录失败时返回键退出，游戏页失败时返回键回目录
 - Leanback + 普通 LAUNCHER，可在小米电视桌面显示
 - 横屏沉浸全屏
@@ -28,11 +28,12 @@
 
 ## 构建
 
-需要 JDK 17+ 与 Android SDK（`local.properties` 里 `sdk.dir=`）。
+需要 JDK 25、Gradle 9.7.1、Android Gradle Plugin 9.4、compileSdk 37（`local.properties` 里 `sdk.dir=`）。
 
 ```bash
-./gradlew :app:assembleDebug
-# 产物：app/build/outputs/apk/debug/app-debug.apk
+./gradlew :app:assembleRelease
+# 产物：app/build/outputs/apk/release/app-release.apk
+# release 关闭 debuggable，并用 debug 证书签名，便于直接安装
 ```
 
 ## 更新游戏
@@ -41,4 +42,4 @@
 
 ## 包名
 
-`cn.binbot.gamesapk`
+`cn.binbot.gamesapk.chromium`
